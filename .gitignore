@@ -32,3 +32,13 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Airlock build artifacts, local SQLite state, and Terraform state
+bin/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+.terraform/
+*.tfstate
+*.tfstate.*
