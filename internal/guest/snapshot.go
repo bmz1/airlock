@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -18,12 +19,11 @@ import (
 
 // SnapshotManager streams /workspace snapshots to/from S3 using presigned URLs (zstd-compressed tar).
 type SnapshotManager struct {
-	workspaceDir string
-	root         *os.Root
-	httpClient   *http.Client
+	fsMgr      *FSManager
+	httpClient *http.Client
 }
 
-// NewSnapshotManager constructs a SnapshotManager confined to fs.root.
+// NewSnapshotManager constructs a SnapshotManager confined to fsMgr.root.
 func NewSnapshotManager(fsMgr *FSManager) *SnapshotManager {
 	tr := &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -32,17 +32,27 @@ func NewSnapshotManager(fsMgr *FSManager) *SnapshotManager {
 		IdleConnTimeout:       60 * time.Second,
 	}
 	return &SnapshotManager{
-		workspaceDir: fsMgr.workspaceDir,
-		root:         fsMgr.root,
-		httpClient:   &http.Client{Transport: tr},
+		fsMgr:      fsMgr,
+		httpClient: &http.Client{Transport: tr},
 	}
 }
 
-// Upload archives workspaceDir (or confined subpath) as tar.zst to a temp file and streams it to presignedURL.
+// Upload archives workspaceDir (or confined subpath) strictly via os.Root to a temp file
+// and streams it to presignedURL.
 func (s *SnapshotManager) Upload(ctx context.Context, presignedURL, subpath string) (int64, error) {
-	dir, err := resolveConfinedDir(s.workspaceDir, subpath)
+	subRel, err := resolveRelPath(s.fsMgr.workspaceDir, "", subpath)
 	if err != nil {
 		return 0, fmt.Errorf("invalid snapshot subpath: %w", err)
+	}
+
+	targetRoot := s.fsMgr.root
+	if subRel != "." {
+		sub, err := s.fsMgr.root.OpenRoot(subRel)
+		if err != nil {
+			return 0, fmt.Errorf("open snapshot subpath: %w", err)
+		}
+		defer sub.Close()
+		targetRoot = sub
 	}
 
 	tmp, err := os.CreateTemp("", "airlock-snapshot-*.tar.zst")
@@ -55,7 +65,7 @@ func (s *SnapshotManager) Upload(ctx context.Context, presignedURL, subpath stri
 		_ = os.Remove(tmpPath)
 	}()
 
-	if err := writeTarZstd(tmp, dir); err != nil {
+	if err := writeTarZstdFromRoot(tmp, targetRoot); err != nil {
 		return 0, fmt.Errorf("archive workspace: %w", err)
 	}
 	info, err := tmp.Stat()
@@ -88,17 +98,17 @@ func (s *SnapshotManager) Upload(ctx context.Context, presignedURL, subpath stri
 
 // Restore downloads a tar.zst archive from presignedURL and extracts it into workspaceDir via os.Root.
 func (s *SnapshotManager) Restore(ctx context.Context, presignedURL, subpath string) (int64, error) {
-	subRel, err := resolveRelPath(s.workspaceDir, "", subpath)
+	subRel, err := resolveRelPath(s.fsMgr.workspaceDir, "", subpath)
 	if err != nil {
 		return 0, fmt.Errorf("invalid restore subpath: %w", err)
 	}
 
-	targetRoot := s.root
+	targetRoot := s.fsMgr.root
 	if subRel != "." {
-		if err := s.root.MkdirAll(subRel, 0o755); err != nil {
+		if err := s.fsMgr.MkdirAll(subRel, 0o755); err != nil {
 			return 0, err
 		}
-		sub, err := s.root.OpenRoot(subRel)
+		sub, err := s.fsMgr.root.OpenRoot(subRel)
 		if err != nil {
 			return 0, err
 		}
@@ -126,7 +136,15 @@ func (s *SnapshotManager) Restore(ctx context.Context, presignedURL, subpath str
 		return 0, fmt.Errorf("zstd decoder: %w", err)
 	}
 
-	_, extractErr := extractTarToRoot(tar.NewReader(dec), targetRoot)
+	// Cap total decompressed bytes before tar.NewReader to prevent PAX header OOM bombs.
+	limited := io.LimitReader(dec, maxTarDecompressedBytes)
+	_, extractErr := extractTarToRoot(
+		tar.NewReader(limited),
+		targetRoot,
+		s.fsMgr.chownFiles,
+		s.fsMgr.sandboxUID,
+		s.fsMgr.sandboxGID,
+	)
 	dec.Close()
 	if extractErr != nil {
 		return cr.n.Load(), fmt.Errorf("extract snapshot: %w", extractErr)
@@ -145,18 +163,16 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func writeTarZstd(w io.Writer, root string) error {
+// writeTarZstdFromRoot walks and reads exclusively through targetRoot (*os.Root) so
+// intermediate symlinks cannot traverse outside the confined workspace directory.
+func writeTarZstdFromRoot(w io.Writer, targetRoot *os.Root) error {
 	zw, err := zstd.NewWriter(w)
 	if err != nil {
 		return err
 	}
 	tw := tar.NewWriter(zw)
 
-	walkErr := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, path)
+	walkErr := fs.WalkDir(targetRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -164,11 +180,24 @@ func writeTarZstd(w io.Writer, root string) error {
 			return nil
 		}
 
+		info, err := targetRoot.Lstat(rel)
+		if err != nil {
+			return err
+		}
+
 		var link string
 		if info.Mode()&os.ModeSymlink != 0 {
-			link, err = os.Readlink(path)
+			link, err = targetRoot.Readlink(rel)
 			if err != nil {
 				return err
+			}
+			// Reject symlinks whose targets escape the workspace root.
+			if filepath.IsAbs(link) {
+				return fmt.Errorf("symlink %q has absolute target %q", rel, link)
+			}
+			resolved := filepath.Clean(filepath.Join(filepath.Dir(rel), link))
+			if resolved == ".." || strings.HasPrefix(resolved, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("symlink %q escapes workspace root", rel)
 			}
 		}
 
@@ -181,7 +210,7 @@ func writeTarZstd(w io.Writer, root string) error {
 			return err
 		}
 		if info.Mode().IsRegular() {
-			f, err := os.Open(path)
+			f, err := targetRoot.Open(rel)
 			if err != nil {
 				return err
 			}

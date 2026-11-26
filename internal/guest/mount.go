@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,16 +45,55 @@ func NewMountManager(baseMountDir, sandboxUser string) *MountManager {
 	}
 }
 
+var s3BucketRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+
+// ValidateS3BucketName validates an S3 bucket name against AWS naming rules and rejects traversal/wildcards.
+func ValidateS3BucketName(bucket string) error {
+	if bucket == "" {
+		return errors.New("bucket is required")
+	}
+	if !s3BucketRe.MatchString(bucket) || strings.Contains(bucket, "..") {
+		return fmt.Errorf("invalid S3 bucket name %q", bucket)
+	}
+	return nil
+}
+
+// ValidateS3Prefix rejects IAM policy wildcards, policy variables, backslashes,
+// control characters, leading '-', and '..' path traversal segments.
+func ValidateS3Prefix(prefix string) error {
+	if prefix == "" {
+		return nil
+	}
+	trimmed := strings.TrimSpace(prefix)
+	if strings.HasPrefix(trimmed, "-") {
+		return errors.New("prefix must not start with '-'")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("prefix must not contain control characters")
+		}
+		if r == '*' || r == '?' || r == '$' || r == '\\' {
+			return fmt.Errorf("prefix must not contain %q", r)
+		}
+	}
+	for seg := range strings.SplitSeq(trimmed, "/") {
+		if seg == ".." || seg == "." {
+			return fmt.Errorf("prefix must not contain %q segment", seg)
+		}
+	}
+	return nil
+}
+
 // ValidateMountSpec validates alias, bucket, mode, prefix, region, and path confinement.
 func ValidateMountSpec(baseMountDir string, spec protocol.MountSpec) (mountPath, mode string, err error) {
 	if err := validateAlias(spec.Alias); err != nil {
 		return "", "", err
 	}
-	if err := validateNoLeadingDash("bucket", spec.Bucket); err != nil {
+	if err := ValidateS3BucketName(spec.Bucket); err != nil {
 		return "", "", err
 	}
-	if spec.Prefix != "" && strings.HasPrefix(strings.TrimSpace(spec.Prefix), "-") {
-		return "", "", errors.New("prefix must not start with '-'")
+	if err := ValidateS3Prefix(spec.Prefix); err != nil {
+		return "", "", err
 	}
 	if spec.Region != "" && strings.HasPrefix(strings.TrimSpace(spec.Region), "-") {
 		return "", "", errors.New("region must not start with '-'")

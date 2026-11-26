@@ -16,7 +16,7 @@ test:
 	go test -race -v ./...
 
 run-local:
-	AIRLOCK_PROVIDER=local AIRLOCK_ADDR=:8088 go run ./cmd/airlock-server
+	AIRLOCK_PROVIDER=local AIRLOCK_ADDR=127.0.0.1:8088 go run ./cmd/airlock-server
 
 clean:
 	rm -rf $(BIN_DIR) airlock.db

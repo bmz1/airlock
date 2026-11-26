@@ -35,7 +35,7 @@ type testHarness struct {
 	prov   *provider.LocalProvider
 }
 
-func newTestHarness(t *testing.T, apiKey string) *testHarness {
+func newTestHarness(t *testing.T, auth api.AuthConfig) *testHarness {
 	t.Helper()
 
 	st, err := store.NewSQLiteStore(":memory:")
@@ -47,15 +47,16 @@ func newTestHarness(t *testing.T, apiKey string) *testHarness {
 		_ = st.Close()
 		t.Fatalf("local provider: %v", err)
 	}
+	lp.SetAllowPreview(true)
 
 	svc := core.NewSandboxService(st, lp, core.ServiceConfig{
 		PreviewBaseDomain: "preview.airlock.local",
 		PreviewScheme:     "http",
 	})
-	restSrv := api.NewServer(svc, apiKey, nil)
-	mcpHandler := api.RequireBearer(apiKey, mcpserver.NewStreamableHandler(svc, nil))
+	restSrv := api.NewServerWithAuth(svc, auth, nil)
+	mcpHandler := api.RequireAuth(auth, mcpserver.NewStreamableHandler(svc, nil))
 	previewProxy := proxy.NewPreviewProxy(svc, "preview.airlock.local", nil)
-	pathPreview := api.RequireBearer(apiKey, http.HandlerFunc(previewProxy.ServePathProxy))
+	pathPreview := api.RequireAuth(auth, http.HandlerFunc(previewProxy.ServePathProxy))
 
 	root := http.NewServeMux()
 	root.Handle("/mcp", mcpHandler)
@@ -65,7 +66,7 @@ func newTestHarness(t *testing.T, apiKey string) *testHarness {
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if sbID, port, ok := previewProxy.MatchHost(r.Host); ok {
-			api.RequireBearer(apiKey, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			api.RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				previewProxy.ServeHostProxy(w, r, sbID, port)
 			})).ServeHTTP(w, r)
 			return
@@ -89,7 +90,7 @@ func newTestHarness(t *testing.T, apiKey string) *testHarness {
 }
 
 func TestEndToEndRESTLifecycleSnapshotsGitAndProxy(t *testing.T) {
-	h := newTestHarness(t, "")
+	h := newTestHarness(t, api.AuthConfig{AllowUnauthenticated: true})
 
 	// 1. Create a local git repo to test source.type="git" bootstrap + git status/commit.
 	repoDir := filepath.Join(t.TempDir(), "origin-repo")
@@ -249,7 +250,7 @@ func TestEndToEndRESTLifecycleSnapshotsGitAndProxy(t *testing.T) {
 }
 
 func TestBearerAuthCoversRESTMCPAndPreview(t *testing.T) {
-	h := newTestHarness(t, "secret-token")
+	h := newTestHarness(t, api.AuthConfig{APIKey: "secret-token"})
 
 	for _, path := range []string{"/v2/sandboxes", "/mcp", "/preview/sbx_1/3000/"} {
 		resp, err := h.client.Get(h.srv.URL + path)
@@ -261,10 +262,107 @@ func TestBearerAuthCoversRESTMCPAndPreview(t *testing.T) {
 			t.Errorf("GET %s without auth = %d, want 401", path, resp.StatusCode)
 		}
 	}
+
+	// Verify RequireBearer fails closed when apiKey is empty (no silent auth bypass).
+	closed := api.RequireBearer("", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	rec := httptest.NewRecorder()
+	closed.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/sandboxes", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("RequireBearer(\"\") = %d, want 401 fail-closed", rec.Code)
+	}
+}
+
+func TestHostAndOriginGuardBlocksDNSRebindingAndCrossOrigin(t *testing.T) {
+	guarded := api.HostAndOriginGuard([]string{"127.0.0.1", "localhost"}, nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// 1. Allowed host succeeds.
+	recOK := httptest.NewRecorder()
+	reqOK := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8088/v2/sandboxes", nil)
+	guarded.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("allowed host = %d, want 200", recOK.Code)
+	}
+
+	// 2. DNS rebinding host is rejected with 403.
+	recRebind := httptest.NewRecorder()
+	reqRebind := httptest.NewRequest(http.MethodPost, "http://evil-rebind.example:8088/v2/sandboxes", nil)
+	guarded.ServeHTTP(recRebind, reqRebind)
+	if recRebind.Code != http.StatusForbidden {
+		t.Fatalf("rebind host = %d, want 403", recRebind.Code)
+	}
+
+	// 3. Cross-origin browser POST is rejected with 403.
+	recCSRF := httptest.NewRecorder()
+	reqCSRF := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8088/v2/sandboxes", nil)
+	reqCSRF.Header.Set("Origin", "https://evil.example")
+	reqCSRF.Header.Set("Sec-Fetch-Site", "cross-site")
+	guarded.ServeHTTP(recCSRF, reqCSRF)
+	if recCSRF.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin POST = %d, want 403", recCSRF.Code)
+	}
+}
+
+func TestMultiTenantIsolationOverHTTP(t *testing.T) {
+	h := newTestHarness(t, api.AuthConfig{
+		TenantKeys: map[string]string{
+			"token-a": "tenant-a",
+			"token-b": "tenant-b",
+		},
+	})
+
+	reqA, err := http.NewRequestWithContext(t.Context(), http.MethodPost, h.srv.URL+"/v2/sandboxes", strings.NewReader(`{"name":"a-box"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqA.Header.Set("Authorization", "Bearer token-a")
+	reqA.Header.Set("Content-Type", "application/json")
+	respA, err := h.client.Do(reqA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created core.SandboxView
+	if err := json.NewDecoder(respA.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	respA.Body.Close()
+	if respA.StatusCode != http.StatusCreated {
+		t.Fatalf("tenant A create = %d, want 201", respA.StatusCode)
+	}
+
+	// Tenant B cannot GET tenant A's sandbox (returns 404).
+	reqB, err := http.NewRequestWithContext(t.Context(), http.MethodGet, h.srv.URL+"/v2/sandboxes/"+created.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqB.Header.Set("Authorization", "Bearer token-b")
+	respB, err := h.client.Do(reqB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respB.Body.Close()
+	if respB.StatusCode != http.StatusNotFound {
+		t.Fatalf("tenant B GET tenant A sandbox = %d, want 404", respB.StatusCode)
+	}
+}
+
+func TestLocalProviderPreviewDisabledByDefault(t *testing.T) {
+	lp, err := provider.NewLocalProvider(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lp.Close)
+
+	if _, _, err := lp.PreviewEndpoint(t.Context(), "vm", "", 6379); err == nil {
+		t.Fatal("expected LocalProvider.PreviewEndpoint to fail closed by default")
+	}
 }
 
 func TestMCPStreamableHTTPEndToEnd(t *testing.T) {
-	h := newTestHarness(t, "")
+	h := newTestHarness(t, api.AuthConfig{AllowUnauthenticated: true})
 	ctx := t.Context()
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)

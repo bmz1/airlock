@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > **Audited Revision:** `3a216c4` (`main`)  
 > **Scope:** Full source, infrastructure, and container audit across `cmd/`, `internal/`, `deploy/terraform/`, `images/`, `go.mod`, and `Makefile`.  
-> **Summary of Open Findings:** **2 Critical**, **4 High**, **4 Medium**, **2 Low** (12 total).
+> **Status:** **All 12 findings remediated** (2 Critical, 4 High, 4 Medium, 2 Low) with automated regression tests.
 
 ---
 

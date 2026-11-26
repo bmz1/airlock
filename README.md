@@ -103,10 +103,10 @@ cd airlock
 make run-local
 ```
 
-This starts `airlock-server` on `:8088` exposing:
+This starts `airlock-server` on `127.0.0.1:8088` with an auto-generated ephemeral dev Bearer token printed at startup (or pass `AIRLOCK_API_KEY` / `--insecure-dev`), exposing:
 - **REST API**: `http://127.0.0.1:8088/v2/sandboxes`
 - **MCP (Streamable HTTP)**: `http://127.0.0.1:8088/mcp`
-- **Path Preview Proxy**: `http://127.0.0.1:8088/preview/{sandboxId}/{port}/`
+- **Wildcard Preview Proxy**: `http://{port}-{sandboxId}.preview.airlock.local:8088/` (opt-in path proxy via `AIRLOCK_ENABLE_PATH_PREVIEW=true` and local loopback preview via `AIRLOCK_LOCAL_ALLOW_PREVIEW=true`)
 
 ### 2. Create a Sandbox & Run Code
 
@@ -255,12 +255,13 @@ Point any Streamable HTTP-capable MCP host (Antigravity, Claude Desktop/Code, Cu
 cd deploy/terraform
 terraform init
 terraform apply -var='region=us-east-1' \
+  -var='control_plane_role_arn=arn:aws:iam::<account>:role/airlock-control-plane' \
   -var='allowed_mount_bucket_arns=["arn:aws:s3:::my-datasets-bucket"]'
 ```
 
 ### 2. Build & Register the Lambda MicroVM Base Image
 
-[`images/build.sh`](images/build.sh) packages the multi-stage [`Dockerfile`](images/base-al2023/Dockerfile) (Amazon Linux 2023 + static `airlockd` + `git` + `mount-s3` + Python 3 + Node.js + unprivileged `sandbox` user), uploads it to S3, and calls `aws lambda-microvms create-microvm-image` with `--additional-os-capabilities '["ALL"]'` (required by AWS Lambda MicroVMs for in-guest FUSE mounts):
+[`images/build.sh`](images/build.sh) packages the multi-stage [`Dockerfile`](images/base-al2023/Dockerfile) (Amazon Linux 2023 + static `airlockd` + `git` + pinned, GPG-verified `mount-s3` + `setpriv` + `nftables` + Python 3 + Node.js + stripped setuid bits + unprivileged `sandbox` user), uploads it to S3, and calls `aws lambda-microvms create-microvm-image` with `--additional-os-capabilities '["SYS_ADMIN","NET_ADMIN"]'`:
 
 ```bash
 AIRLOCK_ARTIFACT_BUCKET="$(terraform -chdir=deploy/terraform output -raw state_bucket)" \
@@ -296,16 +297,22 @@ AIRLOCK_API_KEY="$(openssl rand -hex 32)" \
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `AIRLOCK_PROVIDER` | `local` | Compute backend: `aws` (AWS Lambda MicroVMs) or `local` (in-process dev) |
-| `AIRLOCK_ADDR` | `:8088` | HTTP listen address for REST, `/mcp`, and preview proxy |
+| `AIRLOCK_ADDR` | `127.0.0.1:8088` | HTTP listen address for REST, `/mcp`, and preview proxy |
 | `AIRLOCK_DB` | `./airlock.db` | SQLite database path (opened in WAL mode) |
-| `AIRLOCK_API_KEY` | *(empty)* | Bearer token required for `/v2/*`, `/mcp`, and preview proxy |
+| `AIRLOCK_API_KEY` | *(required in aws; ephemeral in local)* | Bearer token required for `/v2/*`, `/mcp`, and preview proxy (**fails closed**; use `--insecure-dev` to opt out locally) |
+| `AIRLOCK_TENANT_KEYS` | *(empty)* | Optional comma-separated `token=tenantId` pairs for multi-tenant sandbox/snapshot isolation |
+| `AIRLOCK_ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | Allowed `Host` header values for `/v2/*` and `/mcp` (DNS rebinding guard) |
+| `AIRLOCK_ALLOWED_ORIGINS` | *(empty)* | Trusted browser `Origin` allowlist passed to stdlib `http.CrossOriginProtection` |
+| `AIRLOCK_MAX_ACTIVE_SANDBOXES` | `0` *(unlimited)* | Optional fleet cap on active (`creating`/`running`/`suspended`) sandboxes |
 | `AIRLOCK_PUBLIC_PREVIEW` | `false` | Set `true` to allow unauthenticated access to preview port URLs |
+| `AIRLOCK_ENABLE_PATH_PREVIEW` | `false` | Opt-in to enable same-origin `/preview/{id}/{port}/*` route (disabled by default to prevent same-origin XSS) |
+| `AIRLOCK_LOCAL_ALLOW_PREVIEW` | `false` | Opt-in to allow `LocalProvider` preview proxying to host `127.0.0.1` ports |
 | `AIRLOCK_PREVIEW_DOMAIN` | `preview.airlock.local` | Base wildcard domain for `{port}-{sandboxId}.{domain}` |
 | `AIRLOCK_PREVIEW_SCHEME` | `http` | URL scheme used in computed `previewUrls` (`http` or `https`) |
 | `AIRLOCK_AWS_IMAGE` | `airlock-base-al2023` | Default AWS Lambda MicroVM image ARN or identifier |
 | `AIRLOCK_AWS_EXECUTION_ROLE_ARN` | *(empty)* | IAM execution role assumed by running MicroVMs |
 | `AIRLOCK_MOUNT_ROLE_ARN` | *(empty)* | IAM role assumed via STS with inline session policy for S3 mounts |
-| `AIRLOCK_ALLOWED_S3_BUCKETS` | *(empty)* | Comma-separated bucket allowlist for S3 mounts (**fails closed** when empty) |
+| `AIRLOCK_ALLOWED_S3_BUCKETS` | *(empty)* | Comma-separated bucket allowlist for S3 mounts (**fails closed** when empty; `AIRLOCK_SNAPSHOT_BUCKET` is always denied) |
 | `AIRLOCK_SNAPSHOT_BUCKET` | *(empty)* | S3 bucket for presigned workspace snapshots and 8-hour rollover archives |
 | `AIRLOCK_EGRESS_CONNECTORS` | *(empty)* | Optional comma-separated AWS MicroVM egress network connectors |
 | `AIRLOCK_LOCAL_DIR` | *(temp dir)* | Workspace root directory when `AIRLOCK_PROVIDER=local` |
@@ -327,11 +334,12 @@ AIRLOCK_API_KEY="$(openssl rand -hex 32)" \
 Airlock is designed for executing untrusted and AI-generated code with defense-in-depth:
 
 - **Hardware VM Boundary**: Every sandbox runs in its own Firecracker MicroVM via AWS Lambda MicroVMs.
-- **Fail-Closed Privilege Drop**: `airlockd` runs as root solely to execute `mount-s3` and lifecycle hooks; all user commands and Git processes drop to `sandbox` (`uid != 0`, `NoSetGroups: true`, `Setpgid: true`) with sanitized environments stripped of `AIRLOCK_*` and AWS STS variables. If privilege drop fails while running as root, execution aborts rather than running as root.
-- **Kernel-Enforced Path Confinement (`os.Root`)**: All filesystem and tar extraction endpoints operate through Go's `os.OpenRoot` with decompression-bomb caps (`20,000` entries, `64 MiB`/file, `256 MiB` total) and symlink-escape rejection.
-- **Port & Token Isolation**: Hook port `9000` is rejected unconditionally by `AuthHeaders`; daemon port `8080` is reserved and excluded from user-declared preview `ports`; JWE tokens are minted per `(microvm, port)` using `singleflight` and paired with a per-sandbox `X-Airlock-Secret` injected via `RunHookPayload` (failing closed until initialized).
-- **Least-Privilege S3 & Snapshots**: S3 mounts require explicit bucket allowlisting (`AIRLOCK_ALLOWED_S3_BUCKETS`) and inline STS Session Policies enforcing trailing-slash prefix boundaries (`arn:aws:s3:::bucket/prefix/*`). Snapshots use short-lived S3 presigned URLs so MicroVMs never hold broad bucket IAM permissions.
-- **SSRF & Flag-Injection Defenses**: Tarball bootstrap URLs block private, loopback, link-local, and cloud metadata IPs; Git and `mount-s3` invocations validate parameters against leading `-` option injection and insert `--` separators.
+- **Fail-Closed Privilege Drop & Capability Isolation**: `airlockd` runs as root solely for `mount-s3`, `nftables` guard setup, and lifecycle hooks; all user commands and Git processes run via `setpriv` dropping UID/GID/supplementary groups, clearing the capability bounding set (`--bounding-set=-all --inh-caps=-all`), and setting `PR_SET_NO_NEW_PRIVS` with all setuid/setgid bits stripped from the base image.
+- **In-Guest Hook Sealing & Loopback Isolation**: `POST /aws/lambda-microvms/runtime/v1/run` is write-once (sealed with `409 Conflict` after initialization), and `airlockd` installs an `nftables`/`iptables` `skuid` egress rule blocking `uid=1000` processes from connecting to `:8080` or `:9000`.
+- **Kernel-Enforced Path Confinement (`os.Root`)**: All filesystem reads/writes, `mkdir`, tar extraction, `exec`/`git` directory preparation, and snapshot uploads/restores operate through Go's `os.OpenRoot`, with decompressed-stream caps (`272 MiB` pre-tar, `20,000` entries, `64 MiB`/file, `256 MiB` extracted), symlink-escape rejection, and `sandbox`-owned writes.
+- **Fail-Closed Control Plane & Preview Isolation**: `airlock-server` binds `127.0.0.1:8088` by default, fails closed without Bearer credentials, enforces stdlib `http.CrossOriginProtection` + `Host` allowlisting against DNS rebinding, strips `Authorization`/`Cookie`/`X-Airlock-Secret` before forwarding to preview ports, validates port exposure before waking suspended VMs, and supports multi-tenant `AIRLOCK_TENANT_KEYS` scoping.
+- **Least-Privilege S3 & Snapshots**: S3 mounts require explicit bucket allowlisting (`AIRLOCK_ALLOWED_S3_BUCKETS`), explicitly deny `AIRLOCK_SNAPSHOT_BUCKET`, reject IAM wildcards/variables (`*`, `?`, `$`, `..`), enforce trailing-slash prefix policies (`arn:aws:s3:::bucket/prefix/*`), and encrypt state buckets with SSE-KMS + TLS-only bucket policies.
+- **SSRF, Git Hook & Flag-Injection Defenses**: Tarball bootstrap URLs block all non-global-unicast and special-purpose CIDRs (including `0.0.0.0/8`, `100.64.0.0/10`, and NAT64 `64:ff9b::/96`); Git disables repository hooks/fsmonitor (`core.hooksPath=/dev/null`, `core.fsmonitor=false`) during operations and guards against leading `-` option injection.
 
 ---
 

@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -40,6 +42,12 @@ func run(logger *slog.Logger) error {
 	})
 	if err != nil {
 		return fmt.Errorf("init guest server: %w", err)
+	}
+
+	// Block the unprivileged sandbox UID from reaching airlockd's data (:8080) and hook (:9000) ports.
+	if err := guest.InstallLoopbackGuard(sandboxUser, parseAddrPort(dataAddr, 8080), parseAddrPort(hookAddr, 9000)); err != nil {
+		srv.Shutdown(context.Background())
+		return fmt.Errorf("install local port guard: %w", err)
 	}
 
 	dataHTTP := &http.Server{
@@ -94,4 +102,16 @@ func run(logger *slog.Logger) error {
 	}
 	srv.Shutdown(shutdownCtx)
 	return runErr
+}
+
+func parseAddrPort(addr string, fallback int) int {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fallback
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 1 || p > 65535 {
+		return fallback
+	}
+	return p
 }

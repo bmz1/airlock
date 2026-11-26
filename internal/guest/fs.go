@@ -17,26 +17,35 @@ import (
 )
 
 const (
-	maxTarEntries    = 20_000
-	maxTarFileBytes  = 64 << 20  // 64 MiB per file
-	maxTarTotalBytes = 256 << 20 // 256 MiB total extracted
-	maxReadFileBytes = 16 << 20  // 16 MiB per read
+	maxTarEntries           = 20_000
+	maxTarFileBytes         = 64 << 20  // 64 MiB per file
+	maxTarTotalBytes        = 256 << 20 // 256 MiB total extracted
+	maxTarDecompressedBytes = maxTarTotalBytes + (16 << 20)
+	maxReadFileBytes        = 16 << 20 // 16 MiB per read
 )
 
 // FSManager implements workspace-confined filesystem operations using Go's kernel-enforced os.Root.
 type FSManager struct {
 	workspaceDir string
 	root         *os.Root
+	chownFiles   bool
+	sandboxUID   int
+	sandboxGID   int
 }
 
 // NewFSManager constructs an FSManager confined to workspaceDir via os.OpenRoot.
-func NewFSManager(workspaceDir string) (*FSManager, error) {
+// When running as root, newly created files and directories are chowned to sandboxUser.
+func NewFSManager(workspaceDir, sandboxUser string) (*FSManager, error) {
 	abs, err := filepath.Abs(workspaceDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace dir: %w", err)
 	}
 	if err := os.MkdirAll(abs, 0o755); err != nil {
 		return nil, fmt.Errorf("create workspace dir: %w", err)
+	}
+	uid, gid, drop, err := lookupSandboxUIDGID(sandboxUser)
+	if err != nil {
+		return nil, err
 	}
 	root, err := os.OpenRoot(abs)
 	if err != nil {
@@ -45,7 +54,60 @@ func NewFSManager(workspaceDir string) (*FSManager, error) {
 	return &FSManager{
 		workspaceDir: abs,
 		root:         root,
+		chownFiles:   drop,
+		sandboxUID:   int(uid),
+		sandboxGID:   int(gid),
 	}, nil
+}
+
+// MkdirAll creates rel (and any missing parents) strictly inside workspaceDir via os.Root
+// and chowns newly created directories to sandboxUser when running as root.
+func (f *FSManager) MkdirAll(rel string, perm os.FileMode) error {
+	return mkdirAllOwned(f.root, rel, perm, f.chownFiles, f.sandboxUID, f.sandboxGID)
+}
+
+func (f *FSManager) chownFile(file *os.File) error {
+	if !f.chownFiles {
+		return nil
+	}
+	return file.Chown(f.sandboxUID, f.sandboxGID)
+}
+
+func mkdirAllOwned(root *os.Root, rel string, perm os.FileMode, chown bool, uid, gid int) error {
+	cleaned := filepath.Clean(rel)
+	if cleaned == "." || cleaned == "" {
+		return nil
+	}
+	if !chown {
+		return root.MkdirAll(cleaned, perm)
+	}
+
+	parts := strings.Split(filepath.ToSlash(cleaned), "/")
+	cur := ""
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur += "/" + part
+		}
+		if _, err := root.Lstat(cur); err == nil {
+			continue
+		}
+		if err := root.Mkdir(cur, perm); err != nil {
+			if _, statErr := root.Stat(cur); statErr != nil {
+				return err
+			}
+			continue
+		}
+		if df, err := root.Open(cur); err == nil {
+			_ = df.Chown(uid, gid)
+			_ = df.Close()
+		}
+	}
+	return nil
 }
 
 // Close releases the underlying os.Root directory handle.
@@ -126,7 +188,7 @@ func (f *FSManager) WriteTarGz(r io.Reader, cwd string) (int, error) {
 
 	targetRoot := f.root
 	if subRel != "." {
-		if err := f.root.MkdirAll(subRel, 0o755); err != nil {
+		if err := f.MkdirAll(subRel, 0o755); err != nil {
 			return 0, fmt.Errorf("mkdir target: %w", err)
 		}
 		sub, err := f.root.OpenRoot(subRel)
@@ -143,10 +205,12 @@ func (f *FSManager) WriteTarGz(r io.Reader, cwd string) (int, error) {
 	}
 	defer gz.Close()
 
-	return extractTarToRoot(tar.NewReader(gz), targetRoot)
+	// Cap total decompressed bytes before tar.NewReader to prevent PAX header OOM bombs.
+	limited := io.LimitReader(gz, maxTarDecompressedBytes)
+	return extractTarToRoot(tar.NewReader(limited), targetRoot, f.chownFiles, f.sandboxUID, f.sandboxGID)
 }
 
-func extractTarToRoot(tr *tar.Reader, targetRoot *os.Root) (int, error) {
+func extractTarToRoot(tr *tar.Reader, targetRoot *os.Root, chown bool, uid, gid int) (int, error) {
 	var (
 		count      int
 		entries    int
@@ -180,7 +244,7 @@ func extractTarToRoot(tr *tar.Reader, targetRoot *os.Root) (int, error) {
 			if mode == 0 {
 				mode = 0o755
 			}
-			if err := targetRoot.MkdirAll(name, mode); err != nil {
+			if err := mkdirAllOwned(targetRoot, name, mode, chown, uid, gid); err != nil {
 				return count, err
 			}
 		case tar.TypeReg, tar.TypeRegA:
@@ -188,7 +252,7 @@ func extractTarToRoot(tr *tar.Reader, targetRoot *os.Root) (int, error) {
 				return count, fmt.Errorf("tar file %q exceeds max file size (%d bytes)", hdr.Name, maxTarFileBytes)
 			}
 			if parent := filepath.Dir(name); parent != "." {
-				if err := targetRoot.MkdirAll(parent, 0o755); err != nil {
+				if err := mkdirAllOwned(targetRoot, parent, 0o755, chown, uid, gid); err != nil {
 					return count, err
 				}
 			}
@@ -199,6 +263,12 @@ func extractTarToRoot(tr *tar.Reader, targetRoot *os.Root) (int, error) {
 			out, err := targetRoot.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 			if err != nil {
 				return count, err
+			}
+			if chown {
+				if err := out.Chown(uid, gid); err != nil {
+					_ = out.Close()
+					return count, err
+				}
 			}
 
 			remaining := maxTarTotalBytes - totalBytes
@@ -226,7 +296,7 @@ func extractTarToRoot(tr *tar.Reader, targetRoot *os.Root) (int, error) {
 				return count, fmt.Errorf("symlink target escapes target dir: %q", hdr.Linkname)
 			}
 			if parent := filepath.Dir(name); parent != "." {
-				if err := targetRoot.MkdirAll(parent, 0o755); err != nil {
+				if err := mkdirAllOwned(targetRoot, parent, 0o755, chown, uid, gid); err != nil {
 					return count, err
 				}
 			}
@@ -253,7 +323,7 @@ func (f *FSManager) WriteJSONFiles(req protocol.FileWriteJSONRequest) (int, erro
 			return 0, errors.New("cannot overwrite workspace root as a file")
 		}
 		if parent := filepath.Dir(rel); parent != "." {
-			if err := f.root.MkdirAll(parent, 0o755); err != nil {
+			if err := f.MkdirAll(parent, 0o755); err != nil {
 				return 0, fmt.Errorf("mkdir parent for %s: %w", rel, err)
 			}
 		}
@@ -261,8 +331,21 @@ func (f *FSManager) WriteJSONFiles(req protocol.FileWriteJSONRequest) (int, erro
 		if mode == 0 {
 			mode = 0o644
 		}
-		if err := f.root.WriteFile(rel, []byte(item.Content), mode); err != nil {
-			return 0, fmt.Errorf("write %s: %w", rel, err)
+		file, err := f.root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+		if err != nil {
+			return 0, fmt.Errorf("open %s: %w", rel, err)
+		}
+		if err := f.chownFile(file); err != nil {
+			_ = file.Close()
+			return 0, fmt.Errorf("chown %s: %w", rel, err)
+		}
+		_, writeErr := file.WriteString(item.Content)
+		closeErr := file.Close()
+		if writeErr != nil {
+			return 0, fmt.Errorf("write %s: %w", rel, writeErr)
+		}
+		if closeErr != nil {
+			return 0, fmt.Errorf("close %s: %w", rel, closeErr)
 		}
 	}
 	return len(req.Files), nil
@@ -328,7 +411,7 @@ func (f *FSManager) Mkdir(req protocol.MkdirRequest) (string, error) {
 		return "", err
 	}
 	if rel != "." {
-		if err := f.root.MkdirAll(rel, 0o755); err != nil {
+		if err := f.MkdirAll(rel, 0o755); err != nil {
 			return "", err
 		}
 	}

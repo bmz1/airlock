@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,16 +16,31 @@ import (
 
 // GitManager runs workspace-confined, unprivileged git operations without persisting credentials.
 type GitManager struct {
+	fsMgr        *FSManager
 	workspaceDir string
 	sandboxUser  string
 }
 
-// NewGitManager creates a GitManager rooted at workspaceDir.
-func NewGitManager(workspaceDir, sandboxUser string) *GitManager {
+// NewGitManager creates a GitManager rooted at fsMgr's workspace.
+func NewGitManager(fsMgr *FSManager, sandboxUser string) *GitManager {
 	return &GitManager{
-		workspaceDir: workspaceDir,
+		fsMgr:        fsMgr,
+		workspaceDir: fsMgr.workspaceDir,
 		sandboxUser:  sandboxUser,
 	}
+}
+
+func (g *GitManager) resolveExistingRepoDir(dir string) (string, error) {
+	rel, err := resolveRelPath(g.workspaceDir, "", dir)
+	if err != nil {
+		return "", err
+	}
+	if rel != "." {
+		if _, err := g.fsMgr.root.Stat(rel); err != nil {
+			return "", fmt.Errorf("repo dir %q invalid or escapes workspace: %w", dir, err)
+		}
+	}
+	return resolveConfinedDir(g.workspaceDir, rel)
 }
 
 // Clone clones a repository into dest inside workspaceDir, guarding against option injection.
@@ -40,12 +54,21 @@ func (g *GitManager) Clone(ctx context.Context, req protocol.GitCloneRequest) (s
 		}
 	}
 
-	dest, err := resolveConfinedDir(g.workspaceDir, req.Dest)
+	destRel, err := resolveRelPath(g.workspaceDir, "", req.Dest)
 	if err != nil {
 		return "", fmt.Errorf("invalid clone destination: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return "", err
+	if parent := filepath.Dir(destRel); parent != "." && destRel != "." {
+		if err := g.fsMgr.MkdirAll(parent, 0o755); err != nil {
+			return "", err
+		}
+		if _, err := g.fsMgr.root.Stat(parent); err != nil {
+			return "", fmt.Errorf("clone destination parent escapes workspace: %w", err)
+		}
+	}
+	dest, err := resolveConfinedDir(g.workspaceDir, destRel)
+	if err != nil {
+		return "", fmt.Errorf("invalid clone destination: %w", err)
 	}
 
 	args := []string{"clone"}
@@ -70,7 +93,7 @@ func (g *GitManager) Clone(ctx context.Context, req protocol.GitCloneRequest) (s
 
 // Status inspects branch, HEAD, and dirty files in a workspace repository.
 func (g *GitManager) Status(ctx context.Context, dir string) (protocol.GitStatusResponse, error) {
-	repoDir, err := resolveConfinedDir(g.workspaceDir, dir)
+	repoDir, err := g.resolveExistingRepoDir(dir)
 	if err != nil {
 		return protocol.GitStatusResponse{}, fmt.Errorf("invalid repo dir: %w", err)
 	}
@@ -127,7 +150,7 @@ func (g *GitManager) Status(ctx context.Context, dir string) (protocol.GitStatus
 
 // Diff returns the unified git diff for a repo inside workspaceDir.
 func (g *GitManager) Diff(ctx context.Context, dir string) (string, error) {
-	repoDir, err := resolveConfinedDir(g.workspaceDir, dir)
+	repoDir, err := g.resolveExistingRepoDir(dir)
 	if err != nil {
 		return "", fmt.Errorf("invalid repo dir: %w", err)
 	}
@@ -143,7 +166,7 @@ func (g *GitManager) Commit(ctx context.Context, req protocol.GitCommitRequest) 
 	if strings.TrimSpace(req.Message) == "" {
 		return protocol.GitCommitResponse{}, errors.New("commit message is required")
 	}
-	repoDir, err := resolveConfinedDir(g.workspaceDir, req.Dir)
+	repoDir, err := g.resolveExistingRepoDir(req.Dir)
 	if err != nil {
 		return protocol.GitCommitResponse{}, fmt.Errorf("invalid repo dir: %w", err)
 	}
@@ -179,7 +202,7 @@ func (g *GitManager) Commit(ctx context.Context, req protocol.GitCommitRequest) 
 
 // Push pushes commits using an ephemeral GIT_ASKPASS helper that is immediately deleted.
 func (g *GitManager) Push(ctx context.Context, req protocol.GitPushRequest) (string, error) {
-	repoDir, err := resolveConfinedDir(g.workspaceDir, req.Dir)
+	repoDir, err := g.resolveExistingRepoDir(req.Dir)
 	if err != nil {
 		return "", fmt.Errorf("invalid repo dir: %w", err)
 	}
@@ -209,11 +232,21 @@ func (g *GitManager) Push(ctx context.Context, req protocol.GitPushRequest) (str
 }
 
 func (g *GitManager) runGit(ctx context.Context, dir, username, password string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	if err := configureProcessGroup(cmd, g.sandboxUser); err != nil {
+	// Disable repository-controlled hooks, fsmonitor, and credential helpers so
+	// workspace repos cannot execute arbitrary code or read GIT_ASKPASS_PASS.
+	safeArgs := make([]string, 0, 6+len(args))
+	safeArgs = append(safeArgs,
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "credential.helper=",
+	)
+	safeArgs = append(safeArgs, args...)
+
+	cmd, err := prepareUserCommand(ctx, g.sandboxUser, "git", safeArgs...)
+	if err != nil {
 		return "", err
 	}
+	cmd.Dir = dir
 
 	extraEnv := map[string]string{
 		"GIT_TERMINAL_PROMPT": "0",
@@ -239,7 +272,7 @@ func (g *GitManager) runGit(ctx context.Context, dir, username, password string,
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
-	err := cmd.Run()
+	err = cmd.Run()
 	return buf.String(), err
 }
 

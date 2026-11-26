@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"net"
@@ -42,6 +43,7 @@ type SandboxStore interface {
 	UpdateSandbox(ctx context.Context, sb store.Sandbox) error
 	TouchActivity(ctx context.Context, id string, at time.Time) error
 	DeleteSandbox(ctx context.Context, id string) error
+	CountActiveSandboxes(ctx context.Context) (int, error)
 
 	CreateSnapshot(ctx context.Context, snap store.Snapshot) error
 	GetSnapshot(ctx context.Context, id string) (store.Snapshot, error)
@@ -70,10 +72,11 @@ type SandboxView struct {
 
 // ServiceConfig configures SandboxService.
 type ServiceConfig struct {
-	PreviewBaseDomain string // e.g. "preview.airlock.local"
-	PreviewScheme     string // "https" or "http"
-	DefaultImage      string
-	Logger            *slog.Logger
+	PreviewBaseDomain  string // e.g. "preview.airlock.local"
+	PreviewScheme      string // "https" or "http"
+	DefaultImage       string
+	MaxActiveSandboxes int // Optional global quota on active (creating/running/suspended) sandboxes; 0 = unlimited
+	Logger             *slog.Logger
 }
 
 // SandboxService is the single shared core called by both the REST API and MCP Server.
@@ -85,8 +88,8 @@ type SandboxService struct {
 	cfg           ServiceConfig
 	logger        *slog.Logger
 
-	locksMu sync.Mutex
-	sbLocks map[string]*sync.Mutex
+	// Fixed-size striped mutex array prevents unbounded memory growth on arbitrary sandbox IDs.
+	sbLocks [256]sync.Mutex
 }
 
 // NewSandboxService constructs a SandboxService.
@@ -104,21 +107,37 @@ func NewSandboxService(st SandboxStore, prov provider.Provider, cfg ServiceConfi
 		tarballClient: newSSRFSafeHTTPClient(),
 		cfg:           cfg,
 		logger:        logger,
-		sbLocks:       make(map[string]*sync.Mutex),
 	}
 }
 
 func (s *SandboxService) lockSandbox(id string) func() {
-	s.locksMu.Lock()
-	mu, ok := s.sbLocks[id]
-	if !ok {
-		mu = &sync.Mutex{}
-		s.sbLocks[id] = mu
-	}
-	s.locksMu.Unlock()
-
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(id))
+	mu := &s.sbLocks[h.Sum32()%uint32(len(s.sbLocks))]
 	mu.Lock()
 	return mu.Unlock
+}
+
+func (s *SandboxService) getSandboxForTenant(ctx context.Context, id string) (store.Sandbox, error) {
+	sb, err := s.store.GetSandbox(ctx, id)
+	if err != nil {
+		return store.Sandbox{}, err
+	}
+	if tenant := TenantFromContext(ctx); tenant != "" && sb.TenantID != tenant {
+		return store.Sandbox{}, store.ErrNotFound
+	}
+	return sb, nil
+}
+
+func (s *SandboxService) getSnapshotForTenant(ctx context.Context, id string) (store.Snapshot, error) {
+	snap, err := s.store.GetSnapshot(ctx, id)
+	if err != nil {
+		return store.Snapshot{}, err
+	}
+	if tenant := TenantFromContext(ctx); tenant != "" && snap.TenantID != tenant {
+		return store.Snapshot{}, store.ErrNotFound
+	}
+	return snap, nil
 }
 
 // CreateSandbox provisions a MicroVM, mounts S3 buckets, and bootstraps git/tarball/snapshot sources.
@@ -137,20 +156,33 @@ func (s *SandboxService) CreateSandbox(ctx context.Context, req CreateSandboxReq
 	if req.Persistent != nil {
 		persistent = *req.Persistent
 	}
-	idleSec := req.IdleTimeoutSec
-	if idleSec <= 0 {
-		idleSec = defaultIdleTimeoutSec
-	}
 	maxDur := req.MaxDurationSec
 	if maxDur <= 0 || maxDur > defaultMaxDurationSec {
 		maxDur = defaultMaxDurationSec
 	}
+	idleSec := req.IdleTimeoutSec
+	if idleSec <= 0 {
+		idleSec = defaultIdleTimeoutSec
+	}
+	if idleSec > maxDur {
+		idleSec = maxDur
+	}
 
-	// If bootstrapping from a snapshot, verify it exists before spending compute.
+	if s.cfg.MaxActiveSandboxes > 0 {
+		active, err := s.store.CountActiveSandboxes(ctx)
+		if err != nil {
+			return SandboxView{}, fmt.Errorf("check active sandbox quota: %w", err)
+		}
+		if active >= s.cfg.MaxActiveSandboxes {
+			return SandboxView{}, fmt.Errorf("%w: active sandbox quota (%d) reached", ErrConflict, s.cfg.MaxActiveSandboxes)
+		}
+	}
+
+	// If bootstrapping from a snapshot, verify it exists (and belongs to caller's tenant) before spending compute.
 	var snap store.Snapshot
 	if req.Source != nil && req.Source.Type == protocol.SourceTypeSnapshot {
 		var err error
-		snap, err = s.store.GetSnapshot(ctx, req.Source.SnapshotID)
+		snap, err = s.getSnapshotForTenant(ctx, req.Source.SnapshotID)
 		if err != nil {
 			return SandboxView{}, fmt.Errorf("lookup snapshot %q: %w", req.Source.SnapshotID, err)
 		}
@@ -178,6 +210,7 @@ func (s *SandboxService) CreateSandbox(ctx context.Context, req CreateSandboxReq
 
 	sb := store.Sandbox{
 		ID:             id,
+		TenantID:       TenantFromContext(ctx),
 		Name:           req.Name,
 		Image:          image,
 		Status:         store.SandboxStatusCreating,
@@ -286,21 +319,25 @@ func (s *SandboxService) bootstrapSource(ctx context.Context, sb store.Sandbox, 
 
 // GetSandbox returns sandbox details and computed preview URLs.
 func (s *SandboxService) GetSandbox(ctx context.Context, id string) (SandboxView, error) {
-	sb, err := s.store.GetSandbox(ctx, id)
+	sb, err := s.getSandboxForTenant(ctx, id)
 	if err != nil {
 		return SandboxView{}, err
 	}
 	return s.toView(sb), nil
 }
 
-// ListSandboxes returns sandboxes optionally filtered by status.
+// ListSandboxes returns sandboxes optionally filtered by status and caller tenant.
 func (s *SandboxService) ListSandboxes(ctx context.Context, status store.SandboxStatus) ([]SandboxView, error) {
 	list, err := s.store.ListSandboxes(ctx, status)
 	if err != nil {
 		return nil, err
 	}
+	tenant := TenantFromContext(ctx)
 	views := make([]SandboxView, 0, len(list))
 	for _, sb := range list {
+		if tenant != "" && sb.TenantID != tenant {
+			continue
+		}
 		views = append(views, s.toView(sb))
 	}
 	return views, nil
@@ -311,7 +348,7 @@ func (s *SandboxService) SuspendSandbox(ctx context.Context, id string) (Sandbox
 	unlock := s.lockSandbox(id)
 	defer unlock()
 
-	sb, err := s.store.GetSandbox(ctx, id)
+	sb, err := s.getSandboxForTenant(ctx, id)
 	if err != nil {
 		return SandboxView{}, err
 	}
@@ -347,7 +384,7 @@ func (s *SandboxService) ArchiveSandbox(ctx context.Context, id string) (Sandbox
 	unlock := s.lockSandbox(id)
 	defer unlock()
 
-	sb, err := s.store.GetSandbox(ctx, id)
+	sb, err := s.getSandboxForTenant(ctx, id)
 	if err != nil {
 		return SandboxView{}, err
 	}
@@ -366,7 +403,8 @@ func (s *SandboxService) ArchiveSandbox(ctx context.Context, id string) (Sandbox
 		return SandboxView{}, fmt.Errorf("%w: cannot archive sandbox in state %q", ErrConflict, sb.Status)
 	}
 
-	key := fmt.Sprintf("archives/%s/%d.tar.zst", sb.ID, time.Now().UTC().Unix())
+	prevArchiveKey := sb.ArchiveS3Key
+	key := fmt.Sprintf("archives/%s/%d.tar.zst", sb.ID, time.Now().UTC().UnixNano())
 	putURL, err := s.provider.PresignSnapshotUpload(ctx, key)
 	if err != nil {
 		return SandboxView{}, err
@@ -393,44 +431,59 @@ func (s *SandboxService) ArchiveSandbox(ctx context.Context, id string) (Sandbox
 	if err := s.store.UpdateSandbox(ctx, sb); err != nil {
 		return SandboxView{}, err
 	}
+	if prevArchiveKey != "" && prevArchiveKey != key {
+		if err := s.provider.DeleteSnapshotObject(rbCtx, prevArchiveKey); err != nil {
+			s.logger.Warn("cleanup superseded archive object failed", "sandboxId", sb.ID, "key", prevArchiveKey, "err", err)
+		}
+	}
 	return s.toView(sb), nil
 }
 
-// TerminateSandbox destroys the MicroVM and marks the sandbox terminated.
+// TerminateSandbox destroys the MicroVM, deletes any rollover archive object, and marks the sandbox terminated.
 func (s *SandboxService) TerminateSandbox(ctx context.Context, id string) error {
 	unlock := s.lockSandbox(id)
 	defer unlock()
 
-	sb, err := s.store.GetSandbox(ctx, id)
+	sb, err := s.getSandboxForTenant(ctx, id)
 	if err != nil {
 		return err
 	}
+	rbCtx, rbCancel := rollbackContext(ctx)
+	defer rbCancel()
 	if sb.ProviderID != "" {
-		rbCtx, rbCancel := rollbackContext(ctx)
-		defer rbCancel()
 		if err := s.provider.Terminate(rbCtx, sb.ProviderID); err != nil {
 			s.logger.Warn("provider terminate failed", "sandboxId", id, "providerId", sb.ProviderID, "err", err)
+		}
+	}
+	if sb.ArchiveS3Key != "" {
+		if err := s.provider.DeleteSnapshotObject(rbCtx, sb.ArchiveS3Key); err != nil {
+			s.logger.Warn("delete archive object on terminate failed", "sandboxId", id, "key", sb.ArchiveS3Key, "err", err)
 		}
 	}
 	sb.Status = store.SandboxStatusTerminated
 	sb.ProviderID = ""
 	sb.Endpoint = ""
+	sb.ArchiveS3Key = ""
 	sb.SessionStartedAt = nil
 	sb.UpdatedAt = time.Now().UTC()
 	return s.store.UpdateSandbox(ctx, sb)
 }
 
-// ExtendTimeout updates idle timeout (and refreshes activity timestamp).
+// ExtendTimeout updates idle timeout (bounded by MaxDurationSec) and refreshes activity timestamp.
 func (s *SandboxService) ExtendTimeout(ctx context.Context, id string, idleTimeoutSec int) (SandboxView, error) {
 	unlock := s.lockSandbox(id)
 	defer unlock()
 
-	sb, err := s.store.GetSandbox(ctx, id)
+	sb, err := s.getSandboxForTenant(ctx, id)
 	if err != nil {
 		return SandboxView{}, err
 	}
-	if idleTimeoutSec <= 0 {
-		return SandboxView{}, fmt.Errorf("%w: idleTimeoutSec must be positive", ErrInvalidInput)
+	maxAllowed := sb.MaxDurationSec
+	if maxAllowed <= 0 || maxAllowed > defaultMaxDurationSec {
+		maxAllowed = defaultMaxDurationSec
+	}
+	if idleTimeoutSec <= 0 || idleTimeoutSec > maxAllowed {
+		return SandboxView{}, fmt.Errorf("%w: idleTimeoutSec must be between 1 and %d", ErrInvalidInput, maxAllowed)
 	}
 	sb.IdleTimeoutSec = idleTimeoutSec
 	sb.LastActivityAt = time.Now().UTC()
@@ -779,6 +832,7 @@ func (s *SandboxService) CreateSnapshot(ctx context.Context, sandboxID, name str
 
 	snap := store.Snapshot{
 		ID:              snapID,
+		TenantID:        sb.TenantID,
 		Name:            name,
 		SourceSandboxID: sb.ID,
 		Image:           sb.Image,
@@ -793,11 +847,25 @@ func (s *SandboxService) CreateSnapshot(ctx context.Context, sandboxID, name str
 }
 
 func (s *SandboxService) ListSnapshots(ctx context.Context) ([]store.Snapshot, error) {
-	return s.store.ListSnapshots(ctx)
+	list, err := s.store.ListSnapshots(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tenant := TenantFromContext(ctx)
+	if tenant == "" {
+		return list, nil
+	}
+	filtered := make([]store.Snapshot, 0, len(list))
+	for _, snap := range list {
+		if snap.TenantID == tenant {
+			filtered = append(filtered, snap)
+		}
+	}
+	return filtered, nil
 }
 
 func (s *SandboxService) DeleteSnapshot(ctx context.Context, snapID string) error {
-	snap, err := s.store.GetSnapshot(ctx, snapID)
+	snap, err := s.getSnapshotForTenant(ctx, snapID)
 	if err != nil {
 		return err
 	}
@@ -808,20 +876,25 @@ func (s *SandboxService) DeleteSnapshot(ctx context.Context, snapID string) erro
 }
 
 // PreviewTarget resolves the upstream URL and auth headers for a declared exposed sandbox port.
+// Port exposure is verified BEFORE waking or rehydrating a suspended/archived sandbox.
 func (s *SandboxService) PreviewTarget(ctx context.Context, sandboxID string, port int) (string, http.Header, error) {
-	sb, err := s.ensureRunning(ctx, sandboxID)
+	sb, err := s.getSandboxForTenant(ctx, sandboxID)
 	if err != nil {
 		return "", nil, err
 	}
 	if !slices.Contains(sb.Ports, port) {
 		return "", nil, fmt.Errorf("%w: port %d is not exposed on sandbox %q", ErrForbidden, port, sandboxID)
 	}
+	sb, err = s.ensureRunning(ctx, sandboxID)
+	if err != nil {
+		return "", nil, err
+	}
 	return s.provider.PreviewEndpoint(ctx, sb.ProviderID, sb.Endpoint, port)
 }
 
 func (s *SandboxService) ensureRunning(ctx context.Context, id string) (store.Sandbox, error) {
 	// Fast path: check without acquiring the per-sandbox transition lock.
-	sb, err := s.store.GetSandbox(ctx, id)
+	sb, err := s.getSandboxForTenant(ctx, id)
 	if err != nil {
 		return store.Sandbox{}, err
 	}
@@ -833,7 +906,7 @@ func (s *SandboxService) ensureRunning(ctx context.Context, id string) (store.Sa
 	unlock := s.lockSandbox(id)
 	defer unlock()
 
-	sb, err = s.store.GetSandbox(ctx, id)
+	sb, err = s.getSandboxForTenant(ctx, id)
 	if err != nil {
 		return store.Sandbox{}, err
 	}
@@ -1007,7 +1080,7 @@ func newSSRFSafeHTTPClient() *http.Client {
 				return nil, err
 			}
 			for _, ip := range ips {
-				if isRestrictedIP(ip) {
+				if IsRestrictedIP(ip) {
 					return nil, fmt.Errorf("%w: tarball host %q resolved to restricted IP %s", ErrForbidden, host, ip)
 				}
 			}
@@ -1029,12 +1102,49 @@ func newSSRFSafeHTTPClient() *http.Client {
 	}
 }
 
-func isRestrictedIP(ip netip.Addr) bool {
+// restrictedPrefixes covers all IANA special-purpose / non-public IPv4 and IPv6 ranges,
+// including Linux 0.0.0.0/8 (routed to loopback), CGNAT/VPC 100.64.0.0/10, NAT64, and reserved blocks.
+var restrictedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // "This network" (RFC 1122; routes to loopback on Linux)
+	netip.MustParsePrefix("10.0.0.0/8"),      // RFC 1918 private
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT / AWS VPC secondary / Tailscale (RFC 6598)
+	netip.MustParsePrefix("127.0.0.0/8"),     // Loopback
+	netip.MustParsePrefix("169.254.0.0/16"),  // Link-local / Cloud IMDS
+	netip.MustParsePrefix("172.16.0.0/12"),   // RFC 1918 private
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("192.168.0.0/16"),  // RFC 1918 private
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("224.0.0.0/4"),     // Multicast
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved & Limited Broadcast (255.255.255.255/32)
+	netip.MustParsePrefix("::/128"),          // Unspecified
+	netip.MustParsePrefix("::1/128"),         // Loopback
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix (can target IPv4 IMDS)
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use prefix
+	netip.MustParsePrefix("100::/64"),        // Discard-Only
+	netip.MustParsePrefix("2001::/23"),       // IETF Protocol Assignments
+	netip.MustParsePrefix("2001:db8::/32"),   // Documentation
+	netip.MustParsePrefix("fc00::/7"),        // Unique Local Addresses
+	netip.MustParsePrefix("fe80::/10"),       // Link-local
+	netip.MustParsePrefix("ff00::/8"),        // Multicast
+}
+
+// IsRestrictedIP reports whether ip falls into any loopback, private, link-local,
+// CGNAT, NAT64, unspecified, multicast, or IANA special-purpose range.
+func IsRestrictedIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
-	return ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() ||
-		ip.IsUnspecified()
+	if !ip.IsValid() || !ip.IsGlobalUnicast() {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	for _, pfx := range restrictedPrefixes {
+		if pfx.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }

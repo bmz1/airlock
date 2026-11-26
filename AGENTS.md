@@ -43,19 +43,22 @@ internal/reaper     Idle auto-suspend and pre-8h AWS rollover archival
 
 ## Non-Negotiable Security & Concurrency Invariants
 
-1. **Workspace confinement (`os.Root`)**: All filesystem reads/writes, `mkdir`, `list`, tar extraction, and snapshot restores in `internal/guest` must operate through `os.OpenRoot(workspaceDir)` with size/entry caps intact. Never revert to unchecked `filepath.Join` or host-absolute paths.
-2. **Fail-closed privilege drop & auth**:
-   - `internal/guest/proc_unix.go` must fail closed if running as `uid=0` without a valid non-root `sandbox` user.
-   - `internal/guest/server.go` must reject data-plane requests when `daemonSecret == ""`.
-   - `internal/provider/aws_microvm.go` must fail closed when `AIRLOCK_ALLOWED_S3_BUCKETS` is empty and enforce a trailing `/` on non-empty S3 IAM prefix policies (`arn:aws:s3:::bucket/prefix/*`) to prevent sibling-prefix escalation.
-3. **Port isolation**: Never allow port `9000` (AWS lifecycle hooks) in `CreateMicrovmAuthToken` or user-declared `ports`, and never allow port `8080` (daemon data plane) in user-declared `ports`.
+1. **Workspace confinement (`os.Root`)**: All filesystem reads/writes, `mkdir`, `list`, tar extraction, `exec`/`git` directory prep, and snapshot uploads/restores in `internal/guest` must operate through `os.OpenRoot(workspaceDir)` with decompressed-stream and size/entry caps intact, chowning created files/dirs to `sandboxUser` when running as root. Never revert to unchecked `filepath.Join` or host-absolute paths.
+2. **Fail-closed privilege drop, auth, & guest isolation**:
+   - `internal/guest/proc_linux.go` must fail closed if running as `uid=0` without `setpriv` (`--no-new-privs`, `--bounding-set=-all`, `--inh-caps=-all`, `--clear-groups`) and a valid non-root `sandbox` user.
+   - `internal/guest/server.go` must reject data-plane requests when `daemonSecret == ""` and seal `/aws/lambda-microvms/runtime/v1/run` after first initialization (`409 Conflict`).
+   - `cmd/airlockd` must install the `nftables`/`iptables` `skuid` guard blocking `sandbox` UID access to `:8080` and `:9000`.
+   - `internal/api/router.go` (`RequireAuth`/`RequireBearer`) must fail closed when no API key or tenant key is configured (unless `AllowUnauthenticated` is explicitly set), and enforce `HostAndOriginGuard` (`http.CrossOriginProtection` + `Host` allowlist).
+   - `internal/provider/aws_microvm.go` must fail closed when `AIRLOCK_ALLOWED_S3_BUCKETS` is empty, always deny `SnapshotBucket`, reject `*`/`?`/`$`/`\`/`..` in S3 prefixes, and enforce a trailing `/` on non-empty S3 IAM prefix policies (`arn:aws:s3:::bucket/prefix/*`).
+3. **Port & preview isolation**: Never allow port `9000` (AWS lifecycle hooks) in `CreateMicrovmAuthToken` or user-declared `ports`, never allow port `8080` in user-declared `ports`, verify `slices.Contains(sb.Ports, port)` before waking suspended VMs in `PreviewTarget`, and always strip `Authorization`, `Proxy-Authorization`, `Cookie`, and `X-Airlock-Secret` headers in `PreviewProxy`.
 4. **Subprocess & credential safety**:
-   - Always reject leading `-` arguments and pass `--` before positional args in `git` and `mount-s3`.
+   - Always reject leading `-` arguments, pass `--` before positional args in `git` and `mount-s3`, and disable repo hooks/fsmonitor (`-c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper=`) in `GitManager`.
    - Never embed Git tokens in remote URLs or `.git/config`; use the ephemeral `0o700` `GIT_ASKPASS` helper.
    - Never pass `AIRLOCK_*` or AWS STS env vars to user child processes (`buildSanitizedEnv`).
-   - Keep `newSSRFSafeHTTPClient()` on tarball bootstrap fetches so loopback/private/link-local/IMDS IPs remain blocked.
-5. **Lifecycle & streaming safety**:
-   - Acquire `lockSandbox(id)` around state transitions (`Suspend`, `Resume`, `Archive`, `Terminate`, `rehydrateArchivedLocked`, `MountS3`, `UnmountS3`).
+   - Keep `newSSRFSafeHTTPClient()` (`IsRestrictedIP`) blocking all non-global-unicast/special-purpose CIDRs (including `0.0.0.0/8`, `100.64.0.0/10`, and NAT64 `64:ff9b::/96`).
+5. **Lifecycle, tenancy, & streaming safety**:
+   - Acquire striped `lockSandbox(id)` around state transitions (`Suspend`, `Resume`, `Archive`, `Terminate`, `rehydrateArchivedLocked`, `MountS3`, `UnmountS3`).
+   - Enforce `TenantFromContext` ownership via `getSandboxForTenant`/`getSnapshotForTenant`, clean up superseded/terminated `ArchiveS3Key` blobs, and bound `streamPipe` reads with `ReadSlice('\n')`.
    - Use atomic `store.TouchActivity` rather than writing back a stale `Sandbox` struct.
    - Use `context.WithoutCancel` with a bounded timeout for AWS rollback/cleanup calls.
    - Keep `daemonClient.rpcClient` (bounded timeout) separate from `daemonClient.streamClient` (unbounded body duration for `/logs` and tar streams).

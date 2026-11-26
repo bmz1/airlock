@@ -67,6 +67,15 @@ func NewPreviewProxy(resolver TargetResolver, baseDomain string, logger *slog.Lo
 			pr.Out.URL.Path = up.path
 			pr.Out.URL.RawPath = ""
 			pr.Out.Host = up.targetURL.Host
+
+			// Strip Control Plane credentials so untrusted sandbox apps never receive
+			// AIRLOCK_API_KEY, daemon secrets, or Control Plane cookies.
+			pr.Out.Header.Del("Authorization")
+			pr.Out.Header.Del("Proxy-Authorization")
+			pr.Out.Header.Del("X-Airlock-Secret")
+			pr.Out.Header.Del("X-Api-Key")
+			pr.Out.Header.Del("Cookie")
+
 			for k, vals := range up.headers {
 				pr.Out.Header.Del(k)
 				for _, v := range vals {
@@ -126,11 +135,7 @@ func (p *PreviewProxy) ServePathProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid port", http.StatusBadRequest)
 		return
 	}
-	prefix := "/preview/" + sandboxID + "/" + strconv.Itoa(portNum)
-	targetPath := strings.TrimPrefix(r.URL.Path, prefix)
-	if targetPath == "" {
-		targetPath = "/"
-	}
+	targetPath := "/" + strings.TrimPrefix(r.PathValue("rest"), "/")
 	p.forward(w, r, sandboxID, portNum, targetPath)
 }
 

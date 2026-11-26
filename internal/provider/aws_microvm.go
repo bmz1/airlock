@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"golang.org/x/sync/singleflight"
 
+	"github.com/bmz1/airlock/internal/guest"
 	"github.com/bmz1/airlock/internal/protocol"
 )
 
@@ -65,9 +66,11 @@ type AWSMicroVMProvider struct {
 // NewAWSMicroVMProvider constructs a production AWS Lambda MicroVMs provider.
 func NewAWSMicroVMProvider(cfg AWSConfig) *AWSMicroVMProvider {
 	s3Client := s3.NewFromConfig(cfg.AWSConfig)
+	cfg.SnapshotBucket = strings.TrimSpace(cfg.SnapshotBucket)
 	allowed := make(map[string]struct{}, len(cfg.AllowedS3Buckets))
 	for _, b := range cfg.AllowedS3Buckets {
-		if trimmed := strings.TrimSpace(b); trimmed != "" {
+		trimmed := strings.TrimSpace(b)
+		if trimmed != "" && trimmed != cfg.SnapshotBucket {
 			allowed[trimmed] = struct{}{}
 		}
 	}
@@ -257,8 +260,11 @@ func (p *AWSMicroVMProvider) PreviewEndpoint(ctx context.Context, providerID, ba
 // BuildMountSessionPolicy constructs a least-privilege inline STS Session Policy JSON
 // strictly scoped to spec.Bucket and (if set) spec.Prefix with a mandatory trailing slash.
 func BuildMountSessionPolicy(spec protocol.MountSpec) (string, error) {
-	if strings.TrimSpace(spec.Bucket) == "" {
-		return "", errors.New("bucket is required")
+	if err := guest.ValidateS3BucketName(spec.Bucket); err != nil {
+		return "", err
+	}
+	if err := guest.ValidateS3Prefix(spec.Prefix); err != nil {
+		return "", err
 	}
 	mode := cmp.Or(spec.Mode, "ro")
 	if mode != "ro" && mode != "rw" {
@@ -308,6 +314,10 @@ func BuildMountSessionPolicy(spec protocol.MountSpec) (string, error) {
 }
 
 func (p *AWSMicroVMProvider) ScopeS3Credentials(ctx context.Context, spec protocol.MountSpec) (protocol.STSCredentials, error) {
+	// Never allow mounting the internal snapshot/archive state bucket.
+	if p.cfg.SnapshotBucket != "" && spec.Bucket == p.cfg.SnapshotBucket {
+		return protocol.STSCredentials{}, fmt.Errorf("mounting internal snapshot bucket %q is forbidden", spec.Bucket)
+	}
 	// Fail closed when no buckets are explicitly allowlisted.
 	if len(p.allowedBucket) == 0 {
 		return protocol.STSCredentials{}, errors.New("AIRLOCK_ALLOWED_S3_BUCKETS must be configured to allow S3 mounts")

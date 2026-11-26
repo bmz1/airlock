@@ -24,9 +24,9 @@ func TestBuildMountSessionPolicyPrefixIsolation(t *testing.T) {
 
 	var doc struct {
 		Statement []struct {
-			Action    []string          `json:"Action"`
-			Resource  string            `json:"Resource"`
-			Condition map[string]any    `json:"Condition"`
+			Action    []string       `json:"Action"`
+			Resource  string         `json:"Resource"`
+			Condition map[string]any `json:"Condition"`
 		} `json:"Statement"`
 	}
 	if err := json.Unmarshal([]byte(policyJSON), &doc); err != nil {
@@ -52,6 +52,15 @@ func TestBuildMountSessionPolicyPrefixIsolation(t *testing.T) {
 	}); err == nil {
 		t.Error("expected invalid mode to fail")
 	}
+
+	// Reject IAM wildcard / policy-variable / traversal injection in Prefix.
+	for _, badPrefix := range []string{"*", "team-a*", "team-?", "${aws:username}", "a/../b", `a\b`} {
+		if _, err := provider.BuildMountSessionPolicy(protocol.MountSpec{
+			Alias: "bad", Bucket: "shared-bucket", Prefix: badPrefix, Mode: "ro",
+		}); err == nil {
+			t.Errorf("expected BuildMountSessionPolicy to reject prefix %q", badPrefix)
+		}
+	}
 }
 
 func TestAWSMicroVMProviderGuards(t *testing.T) {
@@ -72,5 +81,19 @@ func TestAWSMicroVMProviderGuards(t *testing.T) {
 		Bucket: "any-bucket",
 	}); err == nil {
 		t.Error("expected ScopeS3Credentials to fail closed when AllowedS3Buckets is empty")
+	}
+
+	// SnapshotBucket must NEVER be mountable even if misconfigured in AllowedS3Buckets.
+	pWithSnap := provider.NewAWSMicroVMProvider(provider.AWSConfig{
+		AWSConfig:          aws.Config{Region: "us-east-1"},
+		MountAssumeRoleARN: "arn:aws:iam::123456789012:role/mount",
+		SnapshotBucket:     "airlock-state-internal",
+		AllowedS3Buckets:   []string{"airlock-state-internal", "user-data-bucket"},
+	})
+	if _, err := pWithSnap.ScopeS3Credentials(t.Context(), protocol.MountSpec{
+		Alias:  "state",
+		Bucket: "airlock-state-internal",
+	}); err == nil {
+		t.Error("expected SnapshotBucket mount to be explicitly denied")
 	}
 }

@@ -3,12 +3,16 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -26,21 +30,62 @@ import (
 )
 
 func main() {
+	insecureDev := flag.Bool("insecure-dev", false, "Allow running without AIRLOCK_API_KEY (local development only)")
+	flag.Parse()
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	if err := run(logger); err != nil {
+	if err := run(logger, *insecureDev); err != nil {
 		logger.Error("airlock-server exited with error", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(logger *slog.Logger) error {
-	addr := cmp.Or(os.Getenv("AIRLOCK_ADDR"), ":8088")
+func run(logger *slog.Logger, insecureDev bool) error {
+	addr := cmp.Or(os.Getenv("AIRLOCK_ADDR"), "127.0.0.1:8088")
 	dbPath := cmp.Or(os.Getenv("AIRLOCK_DB"), "./airlock.db")
 	providerKind := cmp.Or(os.Getenv("AIRLOCK_PROVIDER"), "local")
 	apiKey := os.Getenv("AIRLOCK_API_KEY")
+	tenantKeys := parseTenantKeys(os.Getenv("AIRLOCK_TENANT_KEYS"))
 	publicPreview := os.Getenv("AIRLOCK_PUBLIC_PREVIEW") == "true"
+	enablePathPreview := os.Getenv("AIRLOCK_ENABLE_PATH_PREVIEW") == "true"
+	localAllowPreview := os.Getenv("AIRLOCK_LOCAL_ALLOW_PREVIEW") == "true"
 	previewDomain := cmp.Or(os.Getenv("AIRLOCK_PREVIEW_DOMAIN"), "preview.airlock.local")
 	previewScheme := cmp.Or(os.Getenv("AIRLOCK_PREVIEW_SCHEME"), "http")
+	allowedHosts := splitCSV(os.Getenv("AIRLOCK_ALLOWED_HOSTS"))
+	allowedOrigins := splitCSV(os.Getenv("AIRLOCK_ALLOWED_ORIGINS"))
+
+	maxActiveSandboxes := 0
+	if rawMax := strings.TrimSpace(os.Getenv("AIRLOCK_MAX_ACTIVE_SANDBOXES")); rawMax != "" {
+		n, err := strconv.Atoi(rawMax)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid AIRLOCK_MAX_ACTIVE_SANDBOXES %q", rawMax)
+		}
+		maxActiveSandboxes = n
+	}
+
+	// Fail closed on authentication unless --insecure-dev is explicitly enabled in local mode.
+	authCfg := api.AuthConfig{
+		APIKey:     apiKey,
+		TenantKeys: tenantKeys,
+	}
+	if authCfg.APIKey == "" && len(authCfg.TenantKeys) == 0 {
+		switch {
+		case insecureDev && providerKind == "local":
+			authCfg.AllowUnauthenticated = true
+			logger.Warn("running in --insecure-dev mode without authentication; NEVER expose beyond localhost")
+		case providerKind == "local":
+			ephemeralKey := "airlock_dev_" + rand.Text()
+			authCfg.APIKey = ephemeralKey
+			logger.Warn("AIRLOCK_API_KEY unset; generated ephemeral dev bearer token", "bearer_token", ephemeralKey)
+		default:
+			return errors.New("AIRLOCK_API_KEY or AIRLOCK_TENANT_KEYS is required (fail-closed)")
+		}
+	}
+
+	// Default Host allowlist prevents DNS rebinding when AIRLOCK_ALLOWED_HOSTS is unset.
+	if len(allowedHosts) == 0 {
+		allowedHosts = defaultAllowedHosts(addr)
+	}
 
 	st, err := store.NewSQLiteStore(dbPath)
 	if err != nil {
@@ -77,6 +122,7 @@ func run(logger *slog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("start local provider: %w", err)
 		}
+		lp.SetAllowPreview(localAllowPreview)
 		prov = lp
 		closeProv = lp.Close
 	default:
@@ -85,10 +131,11 @@ func run(logger *slog.Logger) error {
 	defer closeProv()
 
 	svc := core.NewSandboxService(st, prov, core.ServiceConfig{
-		PreviewBaseDomain: previewDomain,
-		PreviewScheme:     previewScheme,
-		DefaultImage:      os.Getenv("AIRLOCK_AWS_IMAGE"),
-		Logger:            logger,
+		PreviewBaseDomain:  previewDomain,
+		PreviewScheme:      previewScheme,
+		DefaultImage:       os.Getenv("AIRLOCK_AWS_IMAGE"),
+		MaxActiveSandboxes: maxActiveSandboxes,
+		Logger:             logger,
 	})
 
 	// Start background reaper and await its exit before closing the store on shutdown.
@@ -96,25 +143,28 @@ func run(logger *slog.Logger) error {
 	var bgWG sync.WaitGroup
 	bgWG.Go(func() { rp.Run(ctx) })
 
-	restSrv := api.NewServer(svc, apiKey, logger)
-	mcpHandler := api.RequireBearer(apiKey, mcpserver.NewStreamableHandler(svc, logger))
+	restSrv := api.NewServerWithAuth(svc, authCfg, logger)
+	mcpHandler := api.RequireAuth(authCfg, mcpserver.NewStreamableHandler(svc, logger))
 	previewProxy := proxy.NewPreviewProxy(svc, previewDomain, logger)
 
-	previewAuthKey := apiKey
+	previewAuthCfg := authCfg
 	if publicPreview {
-		previewAuthKey = ""
+		previewAuthCfg = api.AuthConfig{AllowUnauthenticated: true}
 	}
-	pathPreviewHandler := api.RequireBearer(previewAuthKey, http.HandlerFunc(previewProxy.ServePathProxy))
 
 	root := http.NewServeMux()
-	root.Handle("/mcp", mcpHandler)
-	root.Handle("/preview/{id}/{port}", pathPreviewHandler)
-	root.Handle("/preview/{id}/{port}/{rest...}", pathPreviewHandler)
-	root.Handle("/", restSrv.Routes())
+	root.Handle("/mcp", api.HostAndOriginGuard(allowedHosts, allowedOrigins, mcpHandler))
+	if enablePathPreview {
+		// Disabled by default to avoid same-origin XSS between preview apps and Control Plane APIs.
+		pathPreviewHandler := api.RequireAuth(previewAuthCfg, http.HandlerFunc(previewProxy.ServePathProxy))
+		root.Handle("/preview/{id}/{port}", pathPreviewHandler)
+		root.Handle("/preview/{id}/{port}/{rest...}", pathPreviewHandler)
+	}
+	root.Handle("/", api.HostAndOriginGuard(allowedHosts, allowedOrigins, restSrv.Routes()))
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if sbID, port, ok := previewProxy.MatchHost(r.Host); ok {
-			hostHandler := api.RequireBearer(previewAuthKey, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hostHandler := api.RequireAuth(previewAuthCfg, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				previewProxy.ServeHostProxy(w, r, sbID, port)
 			}))
 			hostHandler.ServeHTTP(w, r)
@@ -137,6 +187,7 @@ func run(logger *slog.Logger) error {
 			"provider", providerKind,
 			"rest", "/v2/sandboxes",
 			"mcp_streamable_http", "/mcp",
+			"path_preview_enabled", enablePathPreview,
 		)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
@@ -160,6 +211,37 @@ func run(logger *slog.Logger) error {
 	}
 	bgWG.Wait()
 	return runErr
+}
+
+func defaultAllowedHosts(addr string) []string {
+	hosts := []string{"localhost", "127.0.0.1", "::1"}
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		trimmed := strings.TrimSpace(h)
+		if trimmed != "" && trimmed != "0.0.0.0" && trimmed != "::" {
+			hosts = append(hosts, trimmed)
+		}
+	}
+	return hosts
+}
+
+func parseTenantKeys(raw string) map[string]string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	out := make(map[string]string)
+	for entry := range strings.SplitSeq(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		token, tenantID, ok := strings.Cut(entry, "=")
+		token = strings.TrimSpace(token)
+		tenantID = strings.TrimSpace(tenantID)
+		if ok && token != "" && tenantID != "" {
+			out[token] = tenantID
+		}
+	}
+	return out
 }
 
 func splitCSV(s string) []string {

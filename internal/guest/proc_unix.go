@@ -5,7 +5,6 @@ package guest
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"os/user"
 	"strconv"
 	"syscall"
@@ -34,29 +33,6 @@ func lookupSandboxUIDGID(sandboxUser string) (uid, gid uint32, ok bool, err erro
 		return 0, 0, false, fmt.Errorf("refusing to execute user command with uid 0 (%q)", sandboxUser)
 	}
 	return uint32(parsedUID), uint32(parsedGID), true, nil
-}
-
-// configureProcessGroup isolates child commands into their own process group and fails closed
-// if running as root without a valid non-root sandboxUser.
-func configureProcessGroup(cmd *exec.Cmd, sandboxUser string) error {
-	attr := &syscall.SysProcAttr{
-		Setpgid: true,
-	}
-
-	uid, gid, drop, err := lookupSandboxUIDGID(sandboxUser)
-	if err != nil {
-		return err
-	}
-	if drop {
-		attr.Credential = &syscall.Credential{
-			Uid:         uid,
-			Gid:         gid,
-			NoSetGroups: true,
-		}
-	}
-
-	cmd.SysProcAttr = attr
-	return nil
 }
 
 func killProcessGroup(pid int, sig syscall.Signal) error {

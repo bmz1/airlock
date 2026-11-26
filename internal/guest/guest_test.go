@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,7 +26,7 @@ func TestFSManagerConfinementAndTarSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fm, err := guest.NewFSManager(ws)
+	fm, err := guest.NewFSManager(ws, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,9 +76,46 @@ func TestFSManagerConfinementAndTarSafety(t *testing.T) {
 	}
 }
 
-func TestProcessManagerAsyncKillAndSubscribe(t *testing.T) {
+func TestSnapshotUploadBlocksSymlinkEscape(t *testing.T) {
 	ws := t.TempDir()
-	pm := guest.NewProcessManager(ws, "")
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "shadow"), []byte("root-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(ws, "escape")); err != nil {
+		t.Fatal(err)
+	}
+
+	fm, err := guest.NewFSManager(ws, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fm.Close() })
+
+	uploadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(uploadSrv.Close)
+
+	sm := guest.NewSnapshotManager(fm)
+	if _, err := sm.Upload(t.Context(), uploadSrv.URL+"/snap", "escape"); err == nil {
+		t.Fatal("expected SnapshotManager.Upload to block intermediate symlink subpath escape")
+	}
+	if _, err := sm.Upload(t.Context(), uploadSrv.URL+"/snap", ""); err == nil {
+		t.Fatal("expected SnapshotManager.Upload to reject absolute/escaping symlink inside workspace")
+	}
+}
+
+func TestProcessManagerAsyncKillSubscribeAndLongLine(t *testing.T) {
+	ws := t.TempDir()
+	fm, err := guest.NewFSManager(ws, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fm.Close() })
+
+	pm := guest.NewProcessManager(fm, "")
 	t.Cleanup(pm.KillAll)
 
 	// 1. Async non-detached (Wait:false, Detached:false) must survive caller context cancel.
@@ -93,6 +131,7 @@ func TestProcessManagerAsyncKillAndSubscribe(t *testing.T) {
 	}
 
 	deadline := time.Now().Add(3 * time.Second)
+	completed := false
 	for time.Now().Before(deadline) {
 		cur, ok := pm.Get(info.ID)
 		if !ok {
@@ -116,16 +155,38 @@ func TestProcessManagerAsyncKillAndSubscribe(t *testing.T) {
 			if !ok || ch != nil || len(hist) == 0 {
 				t.Fatalf("expected completed subscribe history, ok=%v ch=%v len=%d", ok, ch, len(hist))
 			}
-			return
+			completed = true
+			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	t.Fatal("timed out waiting for async command to complete")
+	if !completed {
+		t.Fatal("timed out waiting for async command to complete")
+	}
+
+	// 2. Bounded streamPipe handles >32 KiB newline-free output in chunks without OOM.
+	longRes, err := pm.Run(t.Context(), protocol.ExecRequest{
+		Command: "sh",
+		Args:    []string{"-c", "head -c 40000 /dev/zero | tr '\\0' 'A'"},
+		Wait:    true,
+	})
+	if err != nil {
+		t.Fatalf("long newline-free command: %v", err)
+	}
+	if len(longRes.Stdout) != 40000 {
+		t.Fatalf("expected 40000 bytes of newline-free stdout, got %d", len(longRes.Stdout))
+	}
 }
 
-func TestGitManagerFlagInjectionAndEmptyRepoStatus(t *testing.T) {
+func TestGitManagerFlagInjectionHooksDisabledAndEmptyRepoStatus(t *testing.T) {
 	ws := t.TempDir()
-	gm := guest.NewGitManager(ws, "")
+	fm, err := guest.NewFSManager(ws, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fm.Close() })
+
+	gm := guest.NewGitManager(fm, "")
 
 	if _, err := gm.Clone(t.Context(), protocol.GitCloneRequest{
 		URL: "--upload-pack=touch /tmp/pwned",
@@ -155,6 +216,21 @@ func TestGitManagerFlagInjectionAndEmptyRepoStatus(t *testing.T) {
 	if !st.Clean || st.Head != "" {
 		t.Fatalf("expected clean empty repo with empty Head, got %+v", st)
 	}
+
+	// Install a hostile pre-commit hook that always fails; GitManager must disable repo hooks.
+	hookPath := filepath.Join(emptyRepo, ".git", "hooks", "pre-commit")
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho HOOK_EXECUTED >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyRepo, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gm.Commit(t.Context(), protocol.GitCommitRequest{
+		Dir:     "empty",
+		Message: "commit without running repo hooks",
+	}); err != nil {
+		t.Fatalf("expected git commit to bypass repo hooks, got error: %v", err)
+	}
 }
 
 func TestValidateMountSpec(t *testing.T) {
@@ -166,10 +242,16 @@ func TestValidateMountSpec(t *testing.T) {
 	}{
 		{name: "valid ro default", spec: protocol.MountSpec{Alias: "data", Bucket: "my-bucket"}},
 		{name: "valid rw", spec: protocol.MountSpec{Alias: "out_1", Bucket: "my-bucket", Mode: "rw", Prefix: "a/b"}},
-		{name: "invalid uppercase mode fails closed", spec: protocol.MountSpec{Alias: "d", Bucket: "b", Mode: "RO"}, wantErr: true},
-		{name: "traversal alias", spec: protocol.MountSpec{Alias: "../etc", Bucket: "b"}, wantErr: true},
-		{name: "path escape", spec: protocol.MountSpec{Alias: "d", Bucket: "b", Path: "/etc"}, wantErr: true},
+		{name: "invalid uppercase mode fails closed", spec: protocol.MountSpec{Alias: "d", Bucket: "my-bucket", Mode: "RO"}, wantErr: true},
+		{name: "traversal alias", spec: protocol.MountSpec{Alias: "../etc", Bucket: "my-bucket"}, wantErr: true},
+		{name: "path escape", spec: protocol.MountSpec{Alias: "d", Bucket: "my-bucket", Path: "/etc"}, wantErr: true},
 		{name: "flag injection bucket", spec: protocol.MountSpec{Alias: "d", Bucket: "--allow-delete"}, wantErr: true},
+		{name: "wildcard prefix asterisk", spec: protocol.MountSpec{Alias: "d", Bucket: "my-bucket", Prefix: "team-a*"}, wantErr: true},
+		{name: "wildcard prefix question", spec: protocol.MountSpec{Alias: "d", Bucket: "my-bucket", Prefix: "team-?"}, wantErr: true},
+		{name: "policy variable prefix", spec: protocol.MountSpec{Alias: "d", Bucket: "my-bucket", Prefix: "${aws:username}"}, wantErr: true},
+		{name: "dotdot prefix traversal", spec: protocol.MountSpec{Alias: "d", Bucket: "my-bucket", Prefix: "a/../b"}, wantErr: true},
+		{name: "invalid uppercase bucket", spec: protocol.MountSpec{Alias: "d", Bucket: "My-Bucket"}, wantErr: true},
+		{name: "bucket with dotdot", spec: protocol.MountSpec{Alias: "d", Bucket: "my..bucket"}, wantErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -181,17 +263,61 @@ func TestValidateMountSpec(t *testing.T) {
 	}
 }
 
-func TestServerFailsClosedWithoutSecret(t *testing.T) {
+func TestServerFailsClosedWithoutSecretAndSealsRunHook(t *testing.T) {
 	srv, err := guest.NewServer(guest.Config{WorkspaceDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { srv.Shutdown(context.Background()) })
 
+	// 1. Data handler fails closed before /run initializes daemonSecret.
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/fs/list", nil)
 	srv.DataHandler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 when daemonSecret is unset, got %d", rec.Code)
+	}
+
+	// 2. /run rejects empty daemonSecret.
+	recEmpty := httptest.NewRecorder()
+	reqEmpty := httptest.NewRequest(http.MethodPost, "/aws/lambda-microvms/runtime/v1/run", strings.NewReader(`{"sandboxId":"sbx_1"}`))
+	srv.HookHandler().ServeHTTP(recEmpty, reqEmpty)
+	if recEmpty.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for /run without daemonSecret, got %d", recEmpty.Code)
+	}
+
+	// 3. First valid /run succeeds and seals the hook.
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodPost, "/aws/lambda-microvms/runtime/v1/run",
+		strings.NewReader(`{"sandboxId":"sbx_1","daemonSecret":"initial-secret"}`))
+	srv.HookHandler().ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 for first /run, got %d (%s)", rec1.Code, rec1.Body.String())
+	}
+
+	// 4. Second /run attempt to overwrite daemonSecret must be rejected with 409 Conflict.
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/aws/lambda-microvms/runtime/v1/run",
+		strings.NewReader(`{"sandboxId":"sbx_1","daemonSecret":"attacker-secret"}`))
+	srv.HookHandler().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on duplicate /run, got %d", rec2.Code)
+	}
+
+	// 5. Original secret still authenticates; attacker secret is rejected.
+	recAuthOK := httptest.NewRecorder()
+	reqAuthOK := httptest.NewRequest(http.MethodGet, "/fs/list", nil)
+	reqAuthOK.Header.Set(protocol.HeaderDaemonSecret, "initial-secret")
+	srv.DataHandler().ServeHTTP(recAuthOK, reqAuthOK)
+	if recAuthOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 with original secret, got %d", recAuthOK.Code)
+	}
+
+	recAuthBad := httptest.NewRecorder()
+	reqAuthBad := httptest.NewRequest(http.MethodGet, "/fs/list", nil)
+	reqAuthBad.Header.Set(protocol.HeaderDaemonSecret, "attacker-secret")
+	srv.DataHandler().ServeHTTP(recAuthBad, reqAuthBad)
+	if recAuthBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with attacker secret, got %d", recAuthBad.Code)
 	}
 }

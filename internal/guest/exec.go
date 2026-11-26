@@ -95,18 +95,20 @@ func (m *managedCommand) snapshot() protocol.CommandInfo {
 
 // ProcessManager owns command lifecycles inside the MicroVM.
 type ProcessManager struct {
+	fsMgr        *FSManager
 	workspaceDir string
 	sandboxUser  string
 
-	mu      sync.RWMutex
-	cmds    map[string]*managedCommand
+	mu       sync.RWMutex
+	cmds     map[string]*managedCommand
 	cmdOrder []string
 }
 
-// NewProcessManager constructs a ProcessManager rooted at workspaceDir.
-func NewProcessManager(workspaceDir, sandboxUser string) *ProcessManager {
+// NewProcessManager constructs a ProcessManager rooted at fsMgr's workspace.
+func NewProcessManager(fsMgr *FSManager, sandboxUser string) *ProcessManager {
 	return &ProcessManager{
-		workspaceDir: workspaceDir,
+		fsMgr:        fsMgr,
+		workspaceDir: fsMgr.workspaceDir,
 		sandboxUser:  sandboxUser,
 		cmds:         make(map[string]*managedCommand),
 	}
@@ -118,12 +120,21 @@ func (pm *ProcessManager) Run(ctx context.Context, req protocol.ExecRequest) (pr
 		return protocol.CommandInfo{}, errors.New("command is required")
 	}
 
-	cwd, err := resolveConfinedDir(pm.workspaceDir, req.Cwd)
+	relCwd, err := resolveRelPath(pm.workspaceDir, "", req.Cwd)
 	if err != nil {
 		return protocol.CommandInfo{}, fmt.Errorf("invalid cwd: %w", err)
 	}
-	if err := os.MkdirAll(cwd, 0o755); err != nil {
-		return protocol.CommandInfo{}, fmt.Errorf("prepare cwd: %w", err)
+	if relCwd != "." {
+		if err := pm.fsMgr.MkdirAll(relCwd, 0o755); err != nil {
+			return protocol.CommandInfo{}, fmt.Errorf("prepare cwd: %w", err)
+		}
+		if _, err := pm.fsMgr.root.Stat(relCwd); err != nil {
+			return protocol.CommandInfo{}, fmt.Errorf("cwd escapes workspace: %w", err)
+		}
+	}
+	cwd, err := resolveConfinedDir(pm.workspaceDir, relCwd)
+	if err != nil {
+		return protocol.CommandInfo{}, fmt.Errorf("invalid cwd: %w", err)
 	}
 
 	var runCtx context.Context
@@ -146,13 +157,13 @@ func (pm *ProcessManager) Run(ctx context.Context, req protocol.ExecRequest) (pr
 		runCtx, cancel = context.WithTimeout(ctx, timeout)
 	}
 
-	cmd := exec.CommandContext(runCtx, req.Command, req.Args...)
-	cmd.Dir = cwd
-	cmd.Env = buildSanitizedEnv(pm.workspaceDir, req.Env)
-	if err := configureProcessGroup(cmd, pm.sandboxUser); err != nil {
+	cmd, err := prepareUserCommand(runCtx, pm.sandboxUser, req.Command, req.Args...)
+	if err != nil {
 		cancel()
 		return protocol.CommandInfo{}, err
 	}
+	cmd.Dir = cwd
+	cmd.Env = buildSanitizedEnv(pm.workspaceDir, req.Env)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -371,13 +382,17 @@ func (pm *ProcessManager) KillAll() {
 }
 
 func streamPipe(r io.Reader, stream string, mc *managedCommand) {
-	reader := bufio.NewReader(r)
+	const maxChunkBytes = 16 * 1024
+	reader := bufio.NewReaderSize(r, maxChunkBytes)
 	for {
-		line, err := reader.ReadString('\n')
-		if len(line) > 0 {
-			mc.appendChunk(stream, line)
+		chunk, err := reader.ReadSlice('\n')
+		if len(chunk) > 0 {
+			mc.appendChunk(stream, string(chunk))
 		}
 		if err != nil {
+			if errors.Is(err, bufio.ErrBufferFull) {
+				continue
+			}
 			return
 		}
 	}

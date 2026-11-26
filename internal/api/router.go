@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 
@@ -19,34 +20,114 @@ const (
 	maxTarBodyBytes  = 128 << 20 // 128 MiB
 )
 
+// AuthConfig configures Bearer authentication (single API key or per-tenant keys).
+// Fails closed when AllowUnauthenticated is false and no keys are configured.
+type AuthConfig struct {
+	APIKey               string
+	TenantKeys           map[string]string // bearerToken -> tenantID
+	AllowUnauthenticated bool
+}
+
 // Server exposes the Vercel Sandbox v2-inspired REST API using stdlib http.ServeMux.
 type Server struct {
 	svc    *core.SandboxService
-	apiKey string
+	auth   AuthConfig
 	logger *slog.Logger
 }
 
-// NewServer constructs an HTTP API server backed by SandboxService.
+// NewServer constructs an HTTP API server backed by SandboxService using a single API key (fail-closed).
 func NewServer(svc *core.SandboxService, apiKey string, logger *slog.Logger) *Server {
+	return NewServerWithAuth(svc, AuthConfig{APIKey: apiKey}, logger)
+}
+
+// NewServerWithAuth constructs an HTTP API server with full AuthConfig (single-key or multi-tenant).
+func NewServerWithAuth(svc *core.SandboxService, auth AuthConfig, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	return &Server{svc: svc, apiKey: apiKey, logger: logger}
+	return &Server{svc: svc, auth: auth, logger: logger}
 }
 
-// RequireBearer enforces constant-time Bearer token auth when apiKey is non-empty.
+// RequireBearer enforces fail-closed constant-time Bearer token authentication.
 func RequireBearer(apiKey string, next http.Handler) http.Handler {
-	if apiKey == "" {
+	return RequireAuth(AuthConfig{APIKey: apiKey}, next)
+}
+
+// RequireAuth enforces fail-closed constant-time Bearer token auth across single or multi-tenant keys,
+// attaching the matched tenant ID to the request context.
+func RequireAuth(cfg AuthConfig, next http.Handler) http.Handler {
+	if cfg.AllowUnauthenticated {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if cfg.APIKey == "" && len(cfg.TenantKeys) == 0 {
+			writeError(w, http.StatusUnauthorized, "server authentication is not configured")
+			return
+		}
 		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || subtle.ConstantTimeCompare([]byte(token), []byte(apiKey)) != 1 {
+		if !ok || token == "" {
 			writeError(w, http.StatusUnauthorized, "invalid or missing bearer token")
 			return
 		}
+
+		matched := false
+		matchedTenant := ""
+		if cfg.APIKey != "" && subtle.ConstantTimeCompare([]byte(token), []byte(cfg.APIKey)) == 1 {
+			matched = true
+		}
+		for key, tenantID := range cfg.TenantKeys {
+			if key != "" && subtle.ConstantTimeCompare([]byte(token), []byte(key)) == 1 {
+				matched = true
+				matchedTenant = tenantID
+			}
+		}
+		if !matched {
+			writeError(w, http.StatusUnauthorized, "invalid or missing bearer token")
+			return
+		}
+		if matchedTenant != "" {
+			r = r.WithContext(core.WithTenant(r.Context(), matchedTenant))
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// HostAndOriginGuard blocks cross-origin browser requests (via stdlib http.CrossOriginProtection)
+// and rejects unexpected Host headers to prevent DNS rebinding against local or private deployments.
+func HostAndOriginGuard(allowedHosts, trustedOrigins []string, next http.Handler) http.Handler {
+	cop := http.NewCrossOriginProtection()
+	for _, origin := range trustedOrigins {
+		if trimmed := strings.TrimSpace(origin); trimmed != "" {
+			_ = cop.AddTrustedOrigin(trimmed)
+		}
+	}
+	allowedSet := make(map[string]struct{}, len(allowedHosts))
+	for _, h := range allowedHosts {
+		if norm := normalizeHost(h); norm != "" {
+			allowedSet[norm] = struct{}{}
+		}
+	}
+
+	protected := cop.Handler(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(allowedSet) > 0 {
+			reqHost := normalizeHost(r.Host)
+			if _, ok := allowedSet[reqHost]; !ok {
+				writeError(w, http.StatusForbidden, "host not allowed")
+				return
+			}
+		}
+		protected.ServeHTTP(w, r)
+	})
+}
+
+func normalizeHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if parsed, _, err := net.SplitHostPort(h); err == nil {
+		h = parsed
+	}
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	return strings.ToLower(strings.TrimSuffix(h, "."))
 }
 
 // Routes returns an http.Handler serving /healthz and /v2/*.
@@ -81,8 +162,8 @@ func (s *Server) Routes() http.Handler {
 	// Vercel v2 session-scoped path alias mounted on root (strictly more specific than /v2/).
 	sessionsMux := http.NewServeMux()
 	s.registerSessionRoutes(sessionsMux, "/{id}")
-	root.Handle("/v2/sandboxes/sessions/", RequireBearer(s.apiKey, http.StripPrefix("/v2/sandboxes/sessions", sessionsMux)))
-	root.Handle("/v2/", RequireBearer(s.apiKey, v2))
+	root.Handle("/v2/sandboxes/sessions/", RequireAuth(s.auth, http.StripPrefix("/v2/sandboxes/sessions", sessionsMux)))
+	root.Handle("/v2/", RequireAuth(s.auth, v2))
 	return s.recoverer(root)
 }
 

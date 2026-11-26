@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -31,6 +32,7 @@ const (
 // Sandbox is the persistent logical sandbox entity (survives across 8h MicroVM rollovers).
 type Sandbox struct {
 	ID               string               `json:"id"`
+	TenantID         string               `json:"tenantId,omitempty"`
 	Name             string               `json:"name,omitempty"`
 	Image            string               `json:"image"`
 	Status           SandboxStatus        `json:"status"`
@@ -53,6 +55,7 @@ type Sandbox struct {
 // Snapshot represents a reusable workspace checkpoint stored in S3.
 type Snapshot struct {
 	ID              string    `json:"id"`
+	TenantID        string    `json:"tenantId,omitempty"`
 	Name            string    `json:"name,omitempty"`
 	SourceSandboxID string    `json:"sourceSandboxId"`
 	Image           string    `json:"image"`
@@ -91,6 +94,7 @@ func (s *SQLiteStore) migrate() error {
 	schema := `
 CREATE TABLE IF NOT EXISTS sandboxes (
 	id TEXT PRIMARY KEY,
+	tenant_id TEXT NOT NULL DEFAULT '',
 	name TEXT NOT NULL DEFAULT '',
 	image TEXT NOT NULL,
 	status TEXT NOT NULL,
@@ -112,6 +116,7 @@ CREATE TABLE IF NOT EXISTS sandboxes (
 
 CREATE TABLE IF NOT EXISTS snapshots (
 	id TEXT PRIMARY KEY,
+	tenant_id TEXT NOT NULL DEFAULT '',
 	name TEXT NOT NULL DEFAULT '',
 	source_sandbox_id TEXT NOT NULL,
 	image TEXT NOT NULL,
@@ -120,7 +125,22 @@ CREATE TABLE IF NOT EXISTS snapshots (
 	created_at DATETIME NOT NULL
 );
 `
-	_, err := s.db.Exec(schema)
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	// Backfill tenant_id columns on pre-existing SQLite databases.
+	for _, stmt := range []string{
+		`ALTER TABLE sandboxes ADD COLUMN tenant_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE snapshots ADD COLUMN tenant_id TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
+	_, err := s.db.Exec(`
+		CREATE INDEX IF NOT EXISTS idx_sandboxes_tenant ON sandboxes(tenant_id);
+		CREATE INDEX IF NOT EXISTS idx_snapshots_tenant ON snapshots(tenant_id);
+	`)
 	return err
 }
 
@@ -136,12 +156,12 @@ func (s *SQLiteStore) CreateSandbox(ctx context.Context, sb Sandbox) error {
 
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO sandboxes (
-			id, name, image, status, persistent, provider_id, endpoint, daemon_secret,
+			id, tenant_id, name, image, status, persistent, provider_id, endpoint, daemon_secret,
 			ports_json, mounts_json, tags_json, idle_timeout_sec, max_duration_sec,
 			archive_s3_key, session_started_at, last_activity_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		sb.ID, sb.Name, sb.Image, string(sb.Status), boolToInt(sb.Persistent),
+		sb.ID, sb.TenantID, sb.Name, sb.Image, string(sb.Status), boolToInt(sb.Persistent),
 		sb.ProviderID, sb.Endpoint, sb.DaemonSecret,
 		portsJSON, mountsJSON, tagsJSON,
 		sb.IdleTimeoutSec, sb.MaxDurationSec, sb.ArchiveS3Key,
@@ -152,7 +172,7 @@ func (s *SQLiteStore) CreateSandbox(ctx context.Context, sb Sandbox) error {
 
 func (s *SQLiteStore) GetSandbox(ctx context.Context, id string) (Sandbox, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, image, status, persistent, provider_id, endpoint, daemon_secret,
+		SELECT id, tenant_id, name, image, status, persistent, provider_id, endpoint, daemon_secret,
 			ports_json, mounts_json, tags_json, idle_timeout_sec, max_duration_sec,
 			archive_s3_key, session_started_at, last_activity_at, created_at, updated_at
 		FROM sandboxes WHERE id = ?
@@ -162,7 +182,7 @@ func (s *SQLiteStore) GetSandbox(ctx context.Context, id string) (Sandbox, error
 
 func (s *SQLiteStore) ListSandboxes(ctx context.Context, status SandboxStatus) ([]Sandbox, error) {
 	query := `
-		SELECT id, name, image, status, persistent, provider_id, endpoint, daemon_secret,
+		SELECT id, tenant_id, name, image, status, persistent, provider_id, endpoint, daemon_secret,
 			ports_json, mounts_json, tags_json, idle_timeout_sec, max_duration_sec,
 			archive_s3_key, session_started_at, last_activity_at, created_at, updated_at
 		FROM sandboxes`
@@ -188,6 +208,15 @@ func (s *SQLiteStore) ListSandboxes(ctx context.Context, status SandboxStatus) (
 		out = append(out, sb)
 	}
 	return out, rows.Err()
+}
+
+// CountActiveSandboxes returns the number of sandboxes in creating, running, or suspended states.
+func (s *SQLiteStore) CountActiveSandboxes(ctx context.Context) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM sandboxes WHERE status IN (?, ?, ?)
+	`, string(SandboxStatusCreating), string(SandboxStatusRunning), string(SandboxStatusSuspended)).Scan(&count)
+	return count, err
 }
 
 func (s *SQLiteStore) UpdateSandbox(ctx context.Context, sb Sandbox) error {
@@ -238,18 +267,18 @@ func (s *SQLiteStore) DeleteSandbox(ctx context.Context, id string) error {
 
 func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap Snapshot) error {
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO snapshots (id, name, source_sandbox_id, image, s3_key, size_bytes, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, snap.ID, snap.Name, snap.SourceSandboxID, snap.Image, snap.S3Key, snap.SizeBytes, snap.CreatedAt.UTC())
+		INSERT INTO snapshots (id, tenant_id, name, source_sandbox_id, image, s3_key, size_bytes, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, snap.ID, snap.TenantID, snap.Name, snap.SourceSandboxID, snap.Image, snap.S3Key, snap.SizeBytes, snap.CreatedAt.UTC())
 	return err
 }
 
 func (s *SQLiteStore) GetSnapshot(ctx context.Context, id string) (Snapshot, error) {
 	var snap Snapshot
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, name, source_sandbox_id, image, s3_key, size_bytes, created_at
+		SELECT id, tenant_id, name, source_sandbox_id, image, s3_key, size_bytes, created_at
 		FROM snapshots WHERE id = ?
-	`, id).Scan(&snap.ID, &snap.Name, &snap.SourceSandboxID, &snap.Image, &snap.S3Key, &snap.SizeBytes, &snap.CreatedAt)
+	`, id).Scan(&snap.ID, &snap.TenantID, &snap.Name, &snap.SourceSandboxID, &snap.Image, &snap.S3Key, &snap.SizeBytes, &snap.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Snapshot{}, ErrNotFound
 	}
@@ -258,7 +287,7 @@ func (s *SQLiteStore) GetSnapshot(ctx context.Context, id string) (Snapshot, err
 
 func (s *SQLiteStore) ListSnapshots(ctx context.Context) ([]Snapshot, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, source_sandbox_id, image, s3_key, size_bytes, created_at
+		SELECT id, tenant_id, name, source_sandbox_id, image, s3_key, size_bytes, created_at
 		FROM snapshots ORDER BY created_at DESC
 	`)
 	if err != nil {
@@ -269,7 +298,7 @@ func (s *SQLiteStore) ListSnapshots(ctx context.Context) ([]Snapshot, error) {
 	var out []Snapshot
 	for rows.Next() {
 		var snap Snapshot
-		if err := rows.Scan(&snap.ID, &snap.Name, &snap.SourceSandboxID, &snap.Image, &snap.S3Key, &snap.SizeBytes, &snap.CreatedAt); err != nil {
+		if err := rows.Scan(&snap.ID, &snap.TenantID, &snap.Name, &snap.SourceSandboxID, &snap.Image, &snap.S3Key, &snap.SizeBytes, &snap.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, snap)
@@ -327,7 +356,7 @@ func scanSandbox(row scanner) (Sandbox, error) {
 		sessionTime sql.NullTime
 	)
 	err := row.Scan(
-		&sb.ID, &sb.Name, &sb.Image, &statusStr, &persistent,
+		&sb.ID, &sb.TenantID, &sb.Name, &sb.Image, &statusStr, &persistent,
 		&sb.ProviderID, &sb.Endpoint, &sb.DaemonSecret,
 		&portsJSON, &mountsJSON, &tagsJSON,
 		&sb.IdleTimeoutSec, &sb.MaxDurationSec, &sb.ArchiveS3Key,

@@ -66,14 +66,23 @@ type localInstance struct {
 // LocalProvider runs real in-process airlockd guest servers + local snapshot blob storage
 // using net.Listen + http.Server (no net/http/httptest dependency in production binaries).
 type LocalProvider struct {
-	rootDir    string
-	logger     *slog.Logger
-	httpClient *http.Client
-	blobSrv    *localHTTPServer
+	rootDir      string
+	logger       *slog.Logger
+	httpClient   *http.Client
+	blobSrv      *localHTTPServer
+	allowPreview bool
 
 	mu        sync.RWMutex
 	instances map[string]*localInstance
 	blobs     map[string][]byte
+}
+
+// SetAllowPreview enables or disables proxying preview ports to host 127.0.0.1 in local dev mode.
+// Disabled by default to prevent SSRF against arbitrary services bound to localhost.
+func (lp *LocalProvider) SetAllowPreview(allow bool) {
+	lp.mu.Lock()
+	lp.allowPreview = allow
+	lp.mu.Unlock()
 }
 
 // NewLocalProvider creates a LocalProvider rooted in rootDir (or os.TempDir if empty).
@@ -245,6 +254,12 @@ func (lp *LocalProvider) AuthHeaders(_ context.Context, _ string, port int) (htt
 }
 
 func (lp *LocalProvider) PreviewEndpoint(_ context.Context, _, _ string, port int) (string, http.Header, error) {
+	lp.mu.RLock()
+	allowed := lp.allowPreview
+	lp.mu.RUnlock()
+	if !allowed {
+		return "", nil, errors.New("local preview proxying is disabled by default; set AIRLOCK_LOCAL_ALLOW_PREVIEW=true to enable")
+	}
 	return "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), http.Header{}, nil
 }
 

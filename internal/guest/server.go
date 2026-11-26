@@ -29,6 +29,7 @@ type Server struct {
 	mu           sync.RWMutex
 	sandboxID    string
 	daemonSecret string
+	runSealed    bool
 
 	procs     *ProcessManager
 	fs        *FSManager
@@ -54,7 +55,7 @@ func NewServer(cfg Config) (*Server, error) {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
-	fsMgr, err := NewFSManager(wsDir)
+	fsMgr, err := NewFSManager(wsDir, cfg.SandboxUser)
 	if err != nil {
 		return nil, err
 	}
@@ -63,9 +64,9 @@ func NewServer(cfg Config) (*Server, error) {
 		logger:       logger,
 		workspaceDir: fsMgr.workspaceDir,
 		daemonSecret: cfg.DaemonSecret,
-		procs:        NewProcessManager(fsMgr.workspaceDir, cfg.SandboxUser),
+		procs:        NewProcessManager(fsMgr, cfg.SandboxUser),
 		fs:           fsMgr,
-		git:          NewGitManager(fsMgr.workspaceDir, cfg.SandboxUser),
+		git:          NewGitManager(fsMgr, cfg.SandboxUser),
 		mounts:       NewMountManager(cfg.BaseMountDir, cfg.SandboxUser),
 		snapshots:    NewSnapshotManager(fsMgr),
 	}, nil
@@ -157,12 +158,22 @@ func (s *Server) handleRunHook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	if s.runSealed {
+		s.mu.Unlock()
+		writeError(w, http.StatusConflict, "run hook already completed")
+		return
+	}
+	nextSecret := cmp.Or(payload.DaemonSecret, s.daemonSecret)
+	if nextSecret == "" {
+		s.mu.Unlock()
+		writeError(w, http.StatusBadRequest, "daemonSecret is required")
+		return
+	}
 	if payload.SandboxID != "" {
 		s.sandboxID = payload.SandboxID
 	}
-	if payload.DaemonSecret != "" {
-		s.daemonSecret = payload.DaemonSecret
-	}
+	s.daemonSecret = nextSecret
+	s.runSealed = true
 	s.mu.Unlock()
 
 	for _, m := range payload.Mounts {
