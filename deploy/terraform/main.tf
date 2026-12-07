@@ -75,7 +75,7 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "state" {
 resource "aws_s3_bucket_policy" "state_tls_only" {
   bucket = aws_s3_bucket.state.id
   policy = jsonencode({
-    Version   = "2012-10-17"
+    Version = "2012-10-17"
     Statement = [{
       Sid       = "DenyInsecureTransport"
       Effect    = "Deny"
@@ -133,9 +133,9 @@ resource "aws_s3_bucket_lifecycle_configuration" "state" {
 
 # IAM role assumed by AWS Lambda MicroVMs while building images from S3 artifacts.
 resource "aws_iam_role" "microvm_build" {
-  name               = "${var.name_prefix}-microvm-build-role"
+  name = "${var.name_prefix}-microvm-build-role"
   assume_role_policy = jsonencode({
-    Version   = "2012-10-17"
+    Version = "2012-10-17"
     Statement = [{
       Effect    = "Allow"
       Principal = { Service = "lambda.amazonaws.com" }
@@ -150,10 +150,10 @@ resource "aws_iam_role" "microvm_build" {
 }
 
 resource "aws_iam_role_policy" "microvm_build_s3" {
-  name   = "read-build-artifacts"
-  role   = aws_iam_role.microvm_build.id
+  name = "read-build-artifacts"
+  role = aws_iam_role.microvm_build.id
   policy = jsonencode({
-    Version   = "2012-10-17"
+    Version = "2012-10-17"
     Statement = [
       {
         Effect   = "Allow"
@@ -172,9 +172,9 @@ resource "aws_iam_role_policy" "microvm_build_s3" {
 # Minimal execution role attached to running MicroVMs (least privilege: no broad S3 access;
 # snapshots use presigned URLs and S3 Files mounts use per-mount STS session policies).
 resource "aws_iam_role" "microvm_execution" {
-  name               = "${var.name_prefix}-microvm-exec-role"
+  name = "${var.name_prefix}-microvm-exec-role"
   assume_role_policy = jsonencode({
-    Version   = "2012-10-17"
+    Version = "2012-10-17"
     Statement = [{
       Effect    = "Allow"
       Principal = { Service = "lambda.amazonaws.com" }
@@ -193,8 +193,8 @@ resource "aws_iam_role" "microvm_execution" {
 resource "aws_iam_role" "s3_mount" {
   name                 = "${var.name_prefix}-s3files-mount-role"
   max_session_duration = 28800 # Upper bound; role-chained STS calls default to 3600s.
-  assume_role_policy   = jsonencode({
-    Version   = "2012-10-17"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
     Statement = [{
       Effect    = "Allow"
       Principal = { AWS = var.control_plane_role_arn }
@@ -204,15 +204,15 @@ resource "aws_iam_role" "s3_mount" {
 }
 
 resource "aws_iam_role_policy" "s3_mount_filesystems" {
-  count  = length(var.allowed_s3files_arns) > 0 ? 1 : 0
-  name   = "allowed-s3files-filesystems"
-  role   = aws_iam_role.s3_mount.id
+  count = length(var.allowed_s3files_arns) > 0 ? 1 : 0
+  name  = "allowed-s3files-filesystems"
+  role  = aws_iam_role.s3_mount.id
   policy = jsonencode({
-    Version   = "2012-10-17"
+    Version = "2012-10-17"
     Statement = [
       {
-        Effect   = "Allow"
-        Action   = [
+        Effect = "Allow"
+        Action = [
           "s3files:ClientMount",
           "s3files:ClientWrite",
           "s3files-endpoint:*"

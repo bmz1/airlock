@@ -4,7 +4,7 @@ Thank you for your interest in contributing to Airlock!
 
 ## Prerequisites
 
-- **Go 1.27.3+**
+- **Go 1.27.4+**
 - Optional: Terraform `>= 1.6` (for `deploy/terraform` validation)
 
 ## Development Workflow

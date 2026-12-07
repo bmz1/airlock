@@ -4,7 +4,7 @@ Instructions for coding agents working in `github.com/bmz1/airlock`.
 
 ## Project Overview
 
-Airlock is a Go (`go 1.27.3`) Vercel-inspired Sandbox REST API and Streamable HTTP MCP server backed by **AWS Lambda MicroVMs (June 2026)**, with an in-process local provider for fast development and testing.
+Airlock is a Go (`go 1.27.4`) Vercel-inspired Sandbox REST API and Streamable HTTP MCP server backed by **AWS Lambda MicroVMs (June 2026)**, with an in-process local provider for fast development and testing.
 
 Three binaries are built from this module:
 - `cmd/airlock-server` — Control plane (REST `/v2/*`, Streamable HTTP MCP `/mcp`, preview port reverse proxy, background reaper, SQLite WAL store).
@@ -67,7 +67,7 @@ internal/reaper     Idle auto-suspend and pre-8h AWS rollover archival
 
 ## Go & Dependency Conventions
 
-- The module floor is **`go 1.27.3`**.
+- The module floor is **`go 1.27.4`**.
 - **Prefer the Go standard library**:
   - Use `net/http.ServeMux` (`r.PathValue`), `os.Root`, `errors.AsType`, `errors.Is(err, fs.ErrNotExist)`, `sync.WaitGroup.Go`, `new(expr)`, `slices`/`maps`/`cmp.Or`, `strings.CutPrefix`, `crypto/rand.Text()`, and `signal.NotifyContext`.
   - Do **not** add third-party HTTP routers (`chi`, `gin`, etc.) or UUID libraries.
