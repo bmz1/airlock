@@ -10,9 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -89,22 +86,8 @@ func newTestHarness(t *testing.T, auth api.AuthConfig) *testHarness {
 	}
 }
 
-func TestEndToEndRESTLifecycleSnapshotsGitAndProxy(t *testing.T) {
+func TestEndToEndRESTLifecycleSnapshotsAndProxy(t *testing.T) {
 	h := newTestHarness(t, api.AuthConfig{AllowUnauthenticated: true})
-
-	// 1. Create a local git repo to test source.type="git" bootstrap + git status/commit.
-	repoDir := filepath.Join(t.TempDir(), "origin-repo")
-	if err := os.MkdirAll(repoDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	mustRun(t, repoDir, "git", "init")
-	mustRun(t, repoDir, "git", "config", "user.email", "test@airlock.local")
-	mustRun(t, repoDir, "git", "config", "user.name", "Airlock Test")
-	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello from git\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	mustRun(t, repoDir, "git", "add", "README.md")
-	mustRun(t, repoDir, "git", "commit", "-m", "initial")
 
 	// Start preview backend first to bind a race-free ephemeral port.
 	previewBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -113,15 +96,11 @@ func TestEndToEndRESTLifecycleSnapshotsGitAndProxy(t *testing.T) {
 	t.Cleanup(previewBackend.Close)
 	previewPort := previewBackend.Listener.Addr().(*net.TCPAddr).Port
 
-	// 2. Create sandbox via REST API cloning the git repo and exposing previewPort.
+	// 1. Create sandbox via REST API exposing previewPort.
 	var created core.SandboxView
 	doJSONReq(t, h.client, http.MethodPost, h.srv.URL+"/v2/sandboxes", core.CreateSandboxRequest{
 		Name:  "e2e-sandbox",
 		Ports: []int{previewPort},
-		Source: &protocol.Source{
-			Type: protocol.SourceTypeGit,
-			URL:  repoDir,
-		},
 	}, http.StatusCreated, &created)
 
 	if created.ID == "" || created.Status != store.SandboxStatusRunning {
@@ -131,43 +110,26 @@ func TestEndToEndRESTLifecycleSnapshotsGitAndProxy(t *testing.T) {
 		t.Fatalf("unexpected preview url: %+v", created.PreviewURLs)
 	}
 
-	// 3. Verify cloned file via Vercel-compatible session endpoint /v2/sandboxes/sessions/{id}/fs/read.
-	readResp := doRawReq(t, h.client, http.MethodPost, h.srv.URL+"/v2/sandboxes/sessions/"+created.ID+"/fs/read",
-		"application/json", strings.NewReader(`{"path":"README.md"}`), http.StatusOK)
-	if string(readResp) != "hello from git\n" {
-		t.Fatalf("unexpected README content: %q", string(readResp))
-	}
-
-	// 4. Write files via Vercel-compatible gzipped tarball stream (/fs/write).
+	// 2. Write files via Vercel-compatible gzipped tarball stream (/fs/write).
 	tarBuf := buildTarGz(t, map[string]string{
 		"app/hello.txt": "line1\nline2\nline3\n",
 	})
 	doRawReq(t, h.client, http.MethodPost, h.srv.URL+"/v2/sandboxes/sessions/"+created.ID+"/fs/write",
 		"application/gzip", tarBuf, http.StatusOK)
 
-	// Read a 1-indexed line slice.
+	// Read full file via Vercel-compatible session route and 1-indexed line slice.
+	fullFile := doRawReq(t, h.client, http.MethodPost, h.srv.URL+"/v2/sandboxes/sessions/"+created.ID+"/fs/read",
+		"application/json", strings.NewReader(`{"path":"app/hello.txt"}`), http.StatusOK)
+	if string(fullFile) != "line1\nline2\nline3\n" {
+		t.Fatalf("unexpected file content: %q", string(fullFile))
+	}
 	sliced := doRawReq(t, h.client, http.MethodPost, h.srv.URL+"/v2/sandboxes/"+created.ID+"/fs/read",
 		"application/json", strings.NewReader(`{"path":"app/hello.txt","startLine":2,"endLine":2}`), http.StatusOK)
 	if string(sliced) != "line2\n" {
 		t.Fatalf("unexpected line slice: %q", string(sliced))
 	}
 
-	// 5. Verify Git status & commit through structured Git endpoints.
-	var gitStatus protocol.GitStatusResponse
-	doJSONReq(t, h.client, http.MethodGet, h.srv.URL+"/v2/sandboxes/"+created.ID+"/git/status", nil, http.StatusOK, &gitStatus)
-	if gitStatus.Clean || len(gitStatus.Untracked) == 0 {
-		t.Fatalf("expected untracked file in git status, got %+v", gitStatus)
-	}
-
-	var commitResp protocol.GitCommitResponse
-	doJSONReq(t, h.client, http.MethodPost, h.srv.URL+"/v2/sandboxes/"+created.ID+"/git/commit", protocol.GitCommitRequest{
-		Message: "add hello.txt",
-	}, http.StatusOK, &commitResp)
-	if commitResp.CommitSHA == "" {
-		t.Fatal("expected commit sha")
-	}
-
-	// 6. Execute a synchronous command and verify stdout/exitCode.
+	// 3. Execute a synchronous command and verify stdout/exitCode.
 	var cmdOut protocol.CommandInfo
 	doJSONReq(t, h.client, http.MethodPost, h.srv.URL+"/v2/sandboxes/sessions/"+created.ID+"/cmd", protocol.ExecRequest{
 		Command: "sh",
@@ -379,8 +341,8 @@ func TestMCPStreamableHTTPEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list tools: %v", err)
 	}
-	if len(toolsRes.Tools) != 11 {
-		t.Fatalf("expected 11 MCP tools, got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) != 10 {
+		t.Fatalf("expected 10 MCP tools, got %d", len(toolsRes.Tools))
 	}
 
 	createRes, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -517,14 +479,4 @@ func buildTarGz(t *testing.T, files map[string]string) *bytes.Buffer {
 		t.Fatal(err)
 	}
 	return &buf
-}
-
-func mustRun(t *testing.T, dir, name string, args ...string) {
-	t.Helper()
-	cmd := exec.CommandContext(t.Context(), name, args...)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s %v failed: %v\n%s", name, args, err, string(out))
-	}
 }

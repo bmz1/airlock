@@ -26,7 +26,7 @@ func TestSQLiteStoreCRUDAndTouchActivity(t *testing.T) {
 		Status:         store.SandboxStatusRunning,
 		Persistent:     true,
 		Ports:          []int{3000, 5173},
-		Mounts:         []protocol.MountSpec{{Alias: "data", Bucket: "b1", Mode: "ro"}},
+		Mounts:         []protocol.MountSpec{{Alias: "data", FileSystemID: "fs-0123456789abcdef0", Mode: "ro"}},
 		Tags:           map[string]string{"env": "dev"},
 		IdleTimeoutSec: 300,
 		MaxDurationSec: 28800,

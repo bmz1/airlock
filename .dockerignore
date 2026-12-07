@@ -1,0 +1,15 @@
+.git
+.github
+bin/
+*.db
+*.db-wal
+*.db-shm
+.env
+.DS_Store
+deploy/
+README.md
+LICENSE
+SECURITY.md
+CONTRIBUTING.md
+AGENTS.md
+Makefile

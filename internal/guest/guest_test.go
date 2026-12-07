@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/bmz1/airlock/internal/guest"
 	"github.com/bmz1/airlock/internal/protocol"
@@ -74,12 +76,24 @@ func TestFSManagerConfinementAndTarSafety(t *testing.T) {
 	if _, err := fm.WriteTarGz(&symBuf, ""); err == nil {
 		t.Error("expected absolute symlink in tar to fail")
 	}
+
+	// Reject reading a FIFO (named pipe) so ReadFile cannot hang indefinitely.
+	fifoPath := filepath.Join(ws, "hang.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fm.ReadFile(protocol.FileReadRequest{Path: "hang.fifo"}); err == nil {
+		t.Error("expected ReadFile on FIFO to be rejected")
+	}
 }
 
 func TestSnapshotUploadBlocksSymlinkEscape(t *testing.T) {
 	ws := t.TempDir()
 	outsideDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outsideDir, "shadow"), []byte("root-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "safe.txt"), []byte("ok"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(outsideDir, filepath.Join(ws, "escape")); err != nil {
@@ -92,18 +106,47 @@ func TestSnapshotUploadBlocksSymlinkEscape(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = fm.Close() })
 
+	var uploaded bytes.Buffer
 	uploadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
+		uploaded.Reset()
+		_, _ = io.Copy(&uploaded, r.Body)
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(uploadSrv.Close)
 
 	sm := guest.NewSnapshotManager(fm)
+	// Subpath pointing through an escaping symlink MUST fail.
 	if _, err := sm.Upload(t.Context(), uploadSrv.URL+"/snap", "escape"); err == nil {
 		t.Fatal("expected SnapshotManager.Upload to block intermediate symlink subpath escape")
 	}
-	if _, err := sm.Upload(t.Context(), uploadSrv.URL+"/snap", ""); err == nil {
-		t.Fatal("expected SnapshotManager.Upload to reject absolute/escaping symlink inside workspace")
+	// Root snapshot safely skips external symlinks (e.g. Python .venv) while archiving regular files.
+	if _, err := sm.Upload(t.Context(), uploadSrv.URL+"/snap", ""); err != nil {
+		t.Fatalf("expected root SnapshotManager.Upload to succeed skipping external symlink, got: %v", err)
+	}
+	dec, err := zstd.NewReader(bytes.NewReader(uploaded.Bytes()))
+	if err != nil {
+		t.Fatalf("zstd decode: %v", err)
+	}
+	defer dec.Close()
+	tr := tar.NewReader(dec)
+	foundSafe := false
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar next: %v", err)
+		}
+		if hdr.Name == "escape" || strings.Contains(hdr.Name, "shadow") {
+			t.Fatalf("external symlink or target leaked into snapshot: %q", hdr.Name)
+		}
+		if hdr.Name == "safe.txt" {
+			foundSafe = true
+		}
+	}
+	if !foundSafe {
+		t.Fatal("expected safe.txt in snapshot archive")
 	}
 }
 
@@ -178,58 +221,53 @@ func TestProcessManagerAsyncKillSubscribeAndLongLine(t *testing.T) {
 	}
 }
 
-func TestGitManagerFlagInjectionHooksDisabledAndEmptyRepoStatus(t *testing.T) {
+func TestCommandGroupReleasedAfterLeaderExit(t *testing.T) {
 	ws := t.TempDir()
 	fm, err := guest.NewFSManager(ws, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = fm.Close() })
-
-	gm := guest.NewGitManager(fm, "")
-
-	if _, err := gm.Clone(t.Context(), protocol.GitCloneRequest{
-		URL: "--upload-pack=touch /tmp/pwned",
-	}); err == nil {
-		t.Error("expected leading-dash URL to be rejected")
-	}
-	if _, err := gm.Push(t.Context(), protocol.GitPushRequest{
-		Remote: "--receive-pack=evil",
-	}); err == nil {
-		t.Error("expected leading-dash remote to be rejected")
-	}
-
-	// Empty git repo with no commits should return clean status without failing rev-parse HEAD.
-	emptyRepo := filepath.Join(ws, "empty")
-	if err := os.MkdirAll(emptyRepo, 0o755); err != nil {
+	defer fm.Close()
+	pm := guest.NewProcessManager(fm, "")
+	defer pm.KillAll()
+	// Hold a FIFO open in a descendant beyond the shell leader's lifetime.
+	fifo := filepath.Join(ws, "held")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), "git", "init")
-	cmd.Dir = emptyRepo
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init: %v %s", err, string(out))
-	}
-	st, err := gm.Status(t.Context(), "empty")
+	reader, err := os.OpenFile(fifo, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		t.Fatalf("empty repo status failed: %v", err)
-	}
-	if !st.Clean || st.Head != "" {
-		t.Fatalf("expected clean empty repo with empty Head, got %+v", st)
-	}
-
-	// Install a hostile pre-commit hook that always fails; GitManager must disable repo hooks.
-	hookPath := filepath.Join(emptyRepo, ".git", "hooks", "pre-commit")
-	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho HOOK_EXECUTED >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(emptyRepo, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+	defer reader.Close()
+	result, err := pm.Run(t.Context(), protocol.ExecRequest{Command: "sh", Args: []string{"-c", "exec 3>held; sleep 30 & echo ready >&3"}, Wait: true})
+	if err != nil || result.Status != protocol.CommandStatusCompleted {
+		t.Fatalf("shell: %+v %v", result, err)
+	}
+	// Read directly from the nonblocking FIFO because Darwin pipes do not support SetReadDeadline.
+	fd := int(reader.Fd())
+	if err := syscall.SetNonblock(fd, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := gm.Commit(t.Context(), protocol.GitCommitRequest{
-		Dir:     "empty",
-		Message: "commit without running repo hooks",
-	}); err != nil {
-		t.Fatalf("expected git commit to bypass repo hooks, got error: %v", err)
+	var data []byte
+	var buf [32]byte
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		n, err := syscall.Read(fd, buf[:])
+		if err == syscall.EAGAIN && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		if err != nil {
+			t.Fatalf("descendant kept FIFO open: %v", err)
+		}
+		if n == 0 {
+			break
+		}
+		data = append(data, buf[:n]...)
+	}
+	if string(data) != "ready\n" {
+		t.Fatalf("FIFO contents: %q", data)
 	}
 }
 
@@ -240,18 +278,18 @@ func TestValidateMountSpec(t *testing.T) {
 		spec    protocol.MountSpec
 		wantErr bool
 	}{
-		{name: "valid ro default", spec: protocol.MountSpec{Alias: "data", Bucket: "my-bucket"}},
-		{name: "valid rw", spec: protocol.MountSpec{Alias: "out_1", Bucket: "my-bucket", Mode: "rw", Prefix: "a/b"}},
-		{name: "invalid uppercase mode fails closed", spec: protocol.MountSpec{Alias: "d", Bucket: "my-bucket", Mode: "RO"}, wantErr: true},
-		{name: "traversal alias", spec: protocol.MountSpec{Alias: "../etc", Bucket: "my-bucket"}, wantErr: true},
-		{name: "path escape", spec: protocol.MountSpec{Alias: "d", Bucket: "my-bucket", Path: "/etc"}, wantErr: true},
-		{name: "flag injection bucket", spec: protocol.MountSpec{Alias: "d", Bucket: "--allow-delete"}, wantErr: true},
-		{name: "wildcard prefix asterisk", spec: protocol.MountSpec{Alias: "d", Bucket: "my-bucket", Prefix: "team-a*"}, wantErr: true},
-		{name: "wildcard prefix question", spec: protocol.MountSpec{Alias: "d", Bucket: "my-bucket", Prefix: "team-?"}, wantErr: true},
-		{name: "policy variable prefix", spec: protocol.MountSpec{Alias: "d", Bucket: "my-bucket", Prefix: "${aws:username}"}, wantErr: true},
-		{name: "dotdot prefix traversal", spec: protocol.MountSpec{Alias: "d", Bucket: "my-bucket", Prefix: "a/../b"}, wantErr: true},
-		{name: "invalid uppercase bucket", spec: protocol.MountSpec{Alias: "d", Bucket: "My-Bucket"}, wantErr: true},
-		{name: "bucket with dotdot", spec: protocol.MountSpec{Alias: "d", Bucket: "my..bucket"}, wantErr: true},
+		{name: "valid ro default", spec: protocol.MountSpec{Alias: "data", FileSystemID: "fs-0123456789abcdef0"}},
+		{name: "valid rw with ap and subpath", spec: protocol.MountSpec{Alias: "out_1", FileSystemID: "fs-0123456789abcdef0", AccessPointID: "fsap-0123456789abcdef0", Mode: "rw", Subpath: "a/b", Region: "us-east-1"}},
+		{name: "invalid uppercase mode fails closed", spec: protocol.MountSpec{Alias: "d", FileSystemID: "fs-0123456789abcdef0", Mode: "RO"}, wantErr: true},
+		{name: "traversal alias", spec: protocol.MountSpec{Alias: "../etc", FileSystemID: "fs-0123456789abcdef0"}, wantErr: true},
+		{name: "nested destination", spec: protocol.MountSpec{Alias: "d", FileSystemID: "fs-0123456789abcdef0", Path: "/mnt/s3/parent/child"}, wantErr: true},
+		{name: "path escape", spec: protocol.MountSpec{Alias: "d", FileSystemID: "fs-0123456789abcdef0", Path: "/etc"}, wantErr: true},
+		{name: "invalid fs id", spec: protocol.MountSpec{Alias: "d", FileSystemID: "my-bucket"}, wantErr: true},
+		{name: "flag injection fs id", spec: protocol.MountSpec{Alias: "d", FileSystemID: "--bind"}, wantErr: true},
+		{name: "invalid access point", spec: protocol.MountSpec{Alias: "d", FileSystemID: "fs-0123456789abcdef0", AccessPointID: "fsap-bad*"}, wantErr: true},
+		{name: "comma option injection subpath", spec: protocol.MountSpec{Alias: "d", FileSystemID: "fs-0123456789abcdef0", Subpath: "a,rw"}, wantErr: true},
+		{name: "dotdot subpath traversal", spec: protocol.MountSpec{Alias: "d", FileSystemID: "fs-0123456789abcdef0", Subpath: "a/../b"}, wantErr: true},
+		{name: "comma option injection region", spec: protocol.MountSpec{Alias: "d", FileSystemID: "fs-0123456789abcdef0", Region: "us-east-1,rw"}, wantErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -319,5 +357,89 @@ func TestServerFailsClosedWithoutSecretAndSealsRunHook(t *testing.T) {
 	srv.DataHandler().ServeHTTP(recAuthBad, reqAuthBad)
 	if recAuthBad.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 with attacker secret, got %d", recAuthBad.Code)
+	}
+}
+
+func TestRunHookMountFailureRemainsRetryableAndGated(t *testing.T) {
+	srv, err := guest.NewServer(guest.Config{WorkspaceDir: t.TempDir(), BaseMountDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Shutdown(context.Background()) })
+
+	// 1. /run with an invalid mount spec fails (500) and MUST NOT seal /run or enable :8080.
+	recFail := httptest.NewRecorder()
+	reqFail := httptest.NewRequest(http.MethodPost, "/aws/lambda-microvms/runtime/v1/run",
+		strings.NewReader(`{"sandboxId":"sbx_1","daemonSecret":"s1","mounts":[{"spec":{"alias":"bad","fileSystemId":"invalid-id"}}]}`))
+	srv.HookHandler().ServeHTTP(recFail, reqFail)
+	if recFail.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on failed initial mount, got %d", recFail.Code)
+	}
+
+	// :8080 must still reject requests with 401 because mounts did not succeed.
+	recData := httptest.NewRecorder()
+	reqData := httptest.NewRequest(http.MethodGet, "/fs/list", nil)
+	reqData.Header.Set(protocol.HeaderDaemonSecret, "s1")
+	srv.DataHandler().ServeHTTP(recData, reqData)
+	if recData.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 while /run is unsealed after mount failure, got %d", recData.Code)
+	}
+
+	// 2. Retry /run with valid payload succeeds (200) and seals /run.
+	recOK := httptest.NewRecorder()
+	reqOK := httptest.NewRequest(http.MethodPost, "/aws/lambda-microvms/runtime/v1/run",
+		strings.NewReader(`{"sandboxId":"sbx_1","daemonSecret":"s1"}`))
+	srv.HookHandler().ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /run retry, got %d (%s)", recOK.Code, recOK.Body.String())
+	}
+}
+
+func TestStagedWritesReplacePreExistingFIFOWithoutBlocking(t *testing.T) {
+	ws := t.TempDir()
+	fifoPath := filepath.Join(ws, "target.txt")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fm, err := guest.NewFSManager(ws, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fm.Close() })
+
+	// WriteJSONFiles must atomically replace the FIFO without hanging.
+	if _, err := fm.WriteJSONFiles(protocol.FileWriteJSONRequest{
+		Files: []protocol.FileWriteItem{{Path: "target.txt", Content: "replaced-json"}},
+	}); err != nil {
+		t.Fatalf("WriteJSONFiles over FIFO: %v", err)
+	}
+	got, err := fm.ReadFile(protocol.FileReadRequest{Path: "target.txt"})
+	if err != nil || string(got) != "replaced-json" {
+		t.Fatalf("ReadFile after JSON write = %q, %v", string(got), err)
+	}
+
+	// Re-create FIFO and verify WriteTarGz also replaces it without hanging.
+	if err := os.Remove(fifoPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var tarBuf bytes.Buffer
+	gz := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gz)
+	content := "replaced-tar"
+	_ = tw.WriteHeader(&tar.Header{Name: "target.txt", Mode: 0o644, Size: int64(len(content))})
+	_, _ = tw.Write([]byte(content))
+	_ = tw.Close()
+	_ = gz.Close()
+
+	if _, err := fm.WriteTarGz(&tarBuf, ""); err != nil {
+		t.Fatalf("WriteTarGz over FIFO: %v", err)
+	}
+	got2, err := fm.ReadFile(protocol.FileReadRequest{Path: "target.txt"})
+	if err != nil || string(got2) != "replaced-tar" {
+		t.Fatalf("ReadFile after tar write = %q, %v", string(got2), err)
 	}
 }

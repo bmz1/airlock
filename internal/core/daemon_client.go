@@ -17,7 +17,10 @@ import (
 	"github.com/bmz1/airlock/internal/store"
 )
 
-const daemonDataPort = 8080
+const (
+	daemonDataPort             = 8080
+	maxDaemonJSONResponseBytes = 16 << 20 // 16 MiB cap on guest JSON RPC responses
+)
 
 type daemonClient struct {
 	provider     provider.Provider
@@ -26,12 +29,14 @@ type daemonClient struct {
 }
 
 func newDaemonClient(p provider.Provider) *daemonClient {
+	// Do not set a short ResponseHeaderTimeout here: blocking /cmd (wait:true)
+	// and /snapshot/upload|restore hold headers until completion.
+	// Overall RPC duration is bounded by rpcClient.Timeout and request contexts.
 	transport := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-		IdleConnTimeout:       90 * time.Second,
-		MaxIdleConnsPerHost:   32,
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 10 * time.Second,
+		IdleConnTimeout:     90 * time.Second,
+		MaxIdleConnsPerHost: 32,
 	}
 	return &daemonClient{
 		provider: p,
@@ -99,7 +104,14 @@ func (dc *daemonClient) doJSON(ctx context.Context, sb store.Sandbox, method, pa
 		return fmt.Errorf("daemon %s %s failed (%d): %s", method, path, resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	if out != nil {
-		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxDaemonJSONResponseBytes+1))
+		if err != nil {
+			return fmt.Errorf("read daemon response: %w", err)
+		}
+		if len(raw) > maxDaemonJSONResponseBytes {
+			return fmt.Errorf("daemon %s %s response exceeds max size (%d bytes)", method, path, maxDaemonJSONResponseBytes)
+		}
+		if err := json.Unmarshal(raw, out); err != nil {
 			return fmt.Errorf("decode daemon response: %w", err)
 		}
 	}

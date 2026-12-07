@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"cmp"
 	"compress/gzip"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/bmz1/airlock/internal/protocol"
 )
@@ -21,7 +23,9 @@ const (
 	maxTarFileBytes         = 64 << 20  // 64 MiB per file
 	maxTarTotalBytes        = 256 << 20 // 256 MiB total extracted
 	maxTarDecompressedBytes = maxTarTotalBytes + (16 << 20)
-	maxReadFileBytes        = 16 << 20 // 16 MiB per read
+	maxReadFileBytes        = 16 << 20  // 16 MiB max returned per read
+	maxScanFileBytes        = 256 << 20 // 256 MiB max scanned for line-range reads
+	maxListDirEntries       = 5_000     // Bounded directory listing entries
 )
 
 // FSManager implements workspace-confined filesystem operations using Go's kernel-enforced os.Root.
@@ -93,7 +97,10 @@ func mkdirAllOwned(root *os.Root, rel string, perm os.FileMode, chown bool, uid,
 		} else {
 			cur += "/" + part
 		}
-		if _, err := root.Lstat(cur); err == nil {
+		if info, err := root.Lstat(cur); err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("%q exists and is not a directory", cur)
+			}
 			continue
 		}
 		if err := root.Mkdir(cur, perm); err != nil {
@@ -206,8 +213,16 @@ func (f *FSManager) WriteTarGz(r io.Reader, cwd string) (int, error) {
 	defer gz.Close()
 
 	// Cap total decompressed bytes before tar.NewReader to prevent PAX header OOM bombs.
-	limited := io.LimitReader(gz, maxTarDecompressedBytes)
-	return extractTarToRoot(tar.NewReader(limited), targetRoot, f.chownFiles, f.sandboxUID, f.sandboxGID)
+	// Use +1 so hitting the exact limit on a 512-byte tar boundary is still detected.
+	limited := &io.LimitedReader{R: gz, N: maxTarDecompressedBytes + 1}
+	count, err := extractTarToRoot(tar.NewReader(limited), targetRoot, f.chownFiles, f.sandboxUID, f.sandboxGID)
+	if err != nil {
+		return count, err
+	}
+	if limited.N <= 0 {
+		return count, fmt.Errorf("tar archive exceeds max decompressed size (%d bytes)", maxTarDecompressedBytes)
+	}
+	return count, nil
 }
 
 func extractTarToRoot(tr *tar.Reader, targetRoot *os.Root, chown bool, uid, gid int) (int, error) {
@@ -260,30 +275,20 @@ func extractTarToRoot(tr *tar.Reader, targetRoot *os.Root, chown bool, uid, gid 
 			if mode == 0 {
 				mode = 0o644
 			}
-			out, err := targetRoot.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-			if err != nil {
-				return count, err
-			}
-			if chown {
-				if err := out.Chown(uid, gid); err != nil {
-					_ = out.Close()
-					return count, err
-				}
-			}
-
 			remaining := maxTarTotalBytes - totalBytes
 			limit := min(int64(maxTarFileBytes), remaining)
-			n, copyErr := io.Copy(out, io.LimitReader(tr, limit+1))
-			closeErr := out.Close()
-			if copyErr != nil {
-				return count, copyErr
-			}
-			if closeErr != nil {
-				return count, closeErr
-			}
-			if n > limit {
-				_ = targetRoot.Remove(name)
-				return count, fmt.Errorf("tar archive exceeds extraction size limit")
+			n, err := writeStagedFile(targetRoot, name, mode, chown, uid, gid, func(out *os.File) (int64, error) {
+				written, copyErr := io.Copy(out, io.LimitReader(tr, limit+1))
+				if copyErr != nil {
+					return written, copyErr
+				}
+				if written > limit {
+					return written, fmt.Errorf("tar archive exceeds extraction size limit")
+				}
+				return written, nil
+			})
+			if err != nil {
+				return count, err
 			}
 			totalBytes += n
 			count++
@@ -331,24 +336,56 @@ func (f *FSManager) WriteJSONFiles(req protocol.FileWriteJSONRequest) (int, erro
 		if mode == 0 {
 			mode = 0o644
 		}
-		file, err := f.root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-		if err != nil {
-			return 0, fmt.Errorf("open %s: %w", rel, err)
-		}
-		if err := f.chownFile(file); err != nil {
-			_ = file.Close()
-			return 0, fmt.Errorf("chown %s: %w", rel, err)
-		}
-		_, writeErr := file.WriteString(item.Content)
-		closeErr := file.Close()
-		if writeErr != nil {
-			return 0, fmt.Errorf("write %s: %w", rel, writeErr)
-		}
-		if closeErr != nil {
-			return 0, fmt.Errorf("close %s: %w", rel, closeErr)
+		if _, err := writeStagedFile(f.root, rel, mode, f.chownFiles, f.sandboxUID, f.sandboxGID, func(file *os.File) (int64, error) {
+			n, writeErr := file.WriteString(item.Content)
+			return int64(n), writeErr
+		}); err != nil {
+			return 0, fmt.Errorf("write %s: %w", rel, err)
 		}
 	}
 	return len(req.Files), nil
+}
+
+// writeStagedFile creates a fresh regular file in the same parent directory inside root
+// using O_CREATE|O_EXCL (so a pre-existing FIFO can never block openat2), populates and
+// chowns it, closes it, and atomically renames it into place.
+func writeStagedFile(root *os.Root, rel string, mode os.FileMode, chown bool, uid, gid int, writeFn func(*os.File) (int64, error)) (int64, error) {
+	parent := filepath.Dir(rel)
+	tmpBase := ".airlock-tmp-" + strings.ToLower(rand.Text()[:12])
+	tmpRel := tmpBase
+	if parent != "." {
+		tmpRel = filepath.Join(parent, tmpBase)
+	}
+
+	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return 0, err
+	}
+	cleanup := func() {
+		_ = f.Close()
+		_ = root.Remove(tmpRel)
+	}
+	if chown {
+		if err := f.Chown(uid, gid); err != nil {
+			cleanup()
+			return 0, err
+		}
+	}
+	n, writeErr := writeFn(f)
+	closeErr := f.Close()
+	if writeErr != nil {
+		_ = root.Remove(tmpRel)
+		return n, writeErr
+	}
+	if closeErr != nil {
+		_ = root.Remove(tmpRel)
+		return n, closeErr
+	}
+	if err := root.Rename(tmpRel, rel); err != nil {
+		_ = root.Remove(tmpRel)
+		return n, err
+	}
+	return n, nil
 }
 
 // ReadFile opens a file via os.Root (bounded to maxReadFileBytes) or reads a 1-indexed inclusive line range.
@@ -361,11 +398,21 @@ func (f *FSManager) ReadFile(req protocol.FileReadRequest) ([]byte, error) {
 		return nil, err
 	}
 
-	file, err := f.root.Open(rel)
+	// Open with O_NONBLOCK and verify IsRegular() on the opened fd so a concurrent
+	// symlink/FIFO swap (TOCTOU) cannot hang openat2 indefinitely.
+	file, err := f.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("path %q is not a regular file", req.Path)
+	}
 
 	if req.StartLine <= 0 && req.EndLine <= 0 {
 		data, err := io.ReadAll(io.LimitReader(file, maxReadFileBytes+1))
@@ -381,7 +428,8 @@ func (f *FSManager) ReadFile(req protocol.FileReadRequest) ([]byte, error) {
 	start := max(req.StartLine, 1)
 
 	var b strings.Builder
-	scanner := bufio.NewScanner(io.LimitReader(file, maxReadFileBytes))
+	scanLimit := &io.LimitedReader{R: file, N: maxScanFileBytes + 1}
+	scanner := bufio.NewScanner(scanLimit)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	lineNo := 0
 	for scanner.Scan() {
@@ -392,11 +440,18 @@ func (f *FSManager) ReadFile(req protocol.FileReadRequest) ([]byte, error) {
 		if req.EndLine > 0 && lineNo > req.EndLine {
 			break
 		}
-		b.WriteString(scanner.Text())
+		line := scanner.Text()
+		if b.Len()+len(line)+1 > maxReadFileBytes {
+			return nil, fmt.Errorf("requested line range exceeds max read size (%d bytes)", maxReadFileBytes)
+		}
+		b.WriteString(line)
 		b.WriteByte('\n')
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
+	}
+	if scanLimit.N <= 0 && (lineNo < start || (req.EndLine > 0 && lineNo < req.EndLine)) {
+		return nil, fmt.Errorf("file exceeds max line-range scan limit (%d bytes) before reaching requested lines", maxScanFileBytes)
 	}
 	return []byte(b.String()), nil
 }
@@ -434,9 +489,14 @@ func (f *FSManager) ListDir(dir string) (protocol.FileListResponse, error) {
 	}
 	defer dirFile.Close()
 
-	dirEntries, err := dirFile.ReadDir(-1)
-	if err != nil {
+	dirEntries, err := dirFile.ReadDir(maxListDirEntries + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return protocol.FileListResponse{}, err
+	}
+	truncated := false
+	if len(dirEntries) > maxListDirEntries {
+		dirEntries = dirEntries[:maxListDirEntries]
+		truncated = true
 	}
 
 	absDir := f.workspaceDir
@@ -470,7 +530,8 @@ func (f *FSManager) ListDir(dir string) (protocol.FileListResponse, error) {
 	})
 
 	return protocol.FileListResponse{
-		Path:    absDir,
-		Entries: entries,
+		Path:      absDir,
+		Entries:   entries,
+		Truncated: truncated,
 	}, nil
 }

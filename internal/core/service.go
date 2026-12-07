@@ -75,7 +75,8 @@ type ServiceConfig struct {
 	PreviewBaseDomain  string // e.g. "preview.airlock.local"
 	PreviewScheme      string // "https" or "http"
 	DefaultImage       string
-	MaxActiveSandboxes int // Optional global quota on active (creating/running/suspended) sandboxes; 0 = unlimited
+	AllowedImages      []string // Approved image ARNs/identifiers; defaults to [DefaultImage] (fail-closed)
+	MaxActiveSandboxes int      // Optional global quota on active (creating/running/suspended/archiving or pending-cleanup) sandboxes; 0 = unlimited
 	Logger             *slog.Logger
 }
 
@@ -89,13 +90,18 @@ type SandboxService struct {
 	logger        *slog.Logger
 
 	// Fixed-size striped mutex array prevents unbounded memory growth on arbitrary sandbox IDs.
-	sbLocks [256]sync.Mutex
+	sbLocks  [256]sync.Mutex
+	createMu sync.Mutex
 }
 
 // NewSandboxService constructs a SandboxService.
 func NewSandboxService(st SandboxStore, prov provider.Provider, cfg ServiceConfig) *SandboxService {
 	cfg.DefaultImage = cmp.Or(cfg.DefaultImage, defaultImage)
 	cfg.PreviewScheme = cmp.Or(cfg.PreviewScheme, "https")
+	// Fail closed on image selection: when AllowedImages is unset, only DefaultImage is permitted.
+	if len(cfg.AllowedImages) == 0 {
+		cfg.AllowedImages = []string{cfg.DefaultImage}
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
@@ -108,6 +114,10 @@ func NewSandboxService(st SandboxStore, prov provider.Provider, cfg ServiceConfi
 		cfg:           cfg,
 		logger:        logger,
 	}
+}
+
+func (s *SandboxService) isImageAllowed(image string) bool {
+	return slices.Contains(s.cfg.AllowedImages, image)
 }
 
 func (s *SandboxService) lockSandbox(id string) func() {
@@ -140,7 +150,7 @@ func (s *SandboxService) getSnapshotForTenant(ctx context.Context, id string) (s
 	return snap, nil
 }
 
-// CreateSandbox provisions a MicroVM, mounts S3 buckets, and bootstraps git/tarball/snapshot sources.
+// CreateSandbox provisions a MicroVM, mounts Amazon S3 Files, and bootstraps tarball/snapshot sources.
 func (s *SandboxService) CreateSandbox(ctx context.Context, req CreateSandboxRequest) (SandboxView, error) {
 	if err := validatePorts(req.Ports); err != nil {
 		return SandboxView{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
@@ -168,27 +178,30 @@ func (s *SandboxService) CreateSandbox(ctx context.Context, req CreateSandboxReq
 		idleSec = maxDur
 	}
 
-	if s.cfg.MaxActiveSandboxes > 0 {
-		active, err := s.store.CountActiveSandboxes(ctx)
-		if err != nil {
-			return SandboxView{}, fmt.Errorf("check active sandbox quota: %w", err)
-		}
-		if active >= s.cfg.MaxActiveSandboxes {
-			return SandboxView{}, fmt.Errorf("%w: active sandbox quota (%d) reached", ErrConflict, s.cfg.MaxActiveSandboxes)
+	// Validate optional bootstrap source before spending compute.
+	var snap store.Snapshot
+	if req.Source != nil {
+		switch req.Source.Type {
+		case protocol.SourceTypeTarball:
+			if err := validateTarballURL(req.Source.URL); err != nil {
+				return SandboxView{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+			}
+		case protocol.SourceTypeSnapshot:
+			var err error
+			snap, err = s.getSnapshotForTenant(ctx, req.Source.SnapshotID)
+			if err != nil {
+				return SandboxView{}, fmt.Errorf("lookup snapshot %q: %w", req.Source.SnapshotID, err)
+			}
+			if req.Image == "" && snap.Image != "" {
+				image = snap.Image
+			}
+		default:
+			return SandboxView{}, fmt.Errorf("%w: unsupported source type %q", ErrInvalidInput, req.Source.Type)
 		}
 	}
 
-	// If bootstrapping from a snapshot, verify it exists (and belongs to caller's tenant) before spending compute.
-	var snap store.Snapshot
-	if req.Source != nil && req.Source.Type == protocol.SourceTypeSnapshot {
-		var err error
-		snap, err = s.getSnapshotForTenant(ctx, req.Source.SnapshotID)
-		if err != nil {
-			return SandboxView{}, fmt.Errorf("lookup snapshot %q: %w", req.Source.SnapshotID, err)
-		}
-		if req.Image == "" && snap.Image != "" {
-			image = snap.Image
-		}
+	if !s.isImageAllowed(image) {
+		return SandboxView{}, fmt.Errorf("%w: image %q is not in the approved image allowlist", ErrForbidden, image)
 	}
 
 	// Scope temporary STS credentials for any initial S3 mounts.
@@ -225,9 +238,25 @@ func (s *SandboxService) CreateSandbox(ctx context.Context, req CreateSandboxReq
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
+	// Persist the creating row atomically under createMu when a fleet quota is enforced
+	// so concurrent CreateSandbox requests cannot race past MaxActiveSandboxes.
+	s.createMu.Lock()
+	if s.cfg.MaxActiveSandboxes > 0 {
+		active, err := s.store.CountActiveSandboxes(ctx)
+		if err != nil {
+			s.createMu.Unlock()
+			return SandboxView{}, fmt.Errorf("check active sandbox quota: %w", err)
+		}
+		if active >= s.cfg.MaxActiveSandboxes {
+			s.createMu.Unlock()
+			return SandboxView{}, fmt.Errorf("%w: active sandbox quota (%d) reached", ErrConflict, s.cfg.MaxActiveSandboxes)
+		}
+	}
 	if err := s.store.CreateSandbox(ctx, sb); err != nil {
+		s.createMu.Unlock()
 		return SandboxView{}, fmt.Errorf("persist sandbox: %w", err)
 	}
+	s.createMu.Unlock()
 
 	inst, err := s.provider.Start(ctx, provider.StartSpec{
 		SandboxID:       id,
@@ -240,13 +269,31 @@ func (s *SandboxService) CreateSandbox(ctx context.Context, req CreateSandboxReq
 			Mounts:       mountsWithCreds,
 		},
 	})
+
+	// Serialize creating -> running (or rollback) against concurrent TerminateSandbox.
+	unlock := s.lockSandbox(id)
+	cur, getErr := s.store.GetSandbox(ctx, id)
 	if err != nil {
-		rbCtx, rbCancel := rollbackContext(ctx)
-		defer rbCancel()
-		sb.Status = store.SandboxStatusFailed
-		sb.UpdatedAt = time.Now().UTC()
-		_ = s.store.UpdateSandbox(rbCtx, sb)
-		return SandboxView{}, err
+		targetStatus := store.SandboxStatusFailed
+		rollbackSB := sb
+		if getErr == nil && (cur.Status == store.SandboxStatusTerminating || cur.Status == store.SandboxStatusTerminated) {
+			targetStatus = store.SandboxStatusTerminated
+			rollbackSB = cur
+		}
+		rbErr := s.rollbackStart(ctx, rollbackSB, inst.ProviderID, targetStatus, err)
+		unlock()
+		return SandboxView{}, rbErr
+	}
+	if getErr != nil {
+		rbErr := s.rollbackStart(ctx, sb, inst.ProviderID, store.SandboxStatusFailed, getErr)
+		unlock()
+		return SandboxView{}, rbErr
+	}
+	if cur.Status != store.SandboxStatusCreating {
+		// Concurrent deletion won the race while provider.Start was in flight; terminate the new VM.
+		rbErr := s.rollbackStart(ctx, cur, inst.ProviderID, store.SandboxStatusTerminated, fmt.Errorf("%w: sandbox %q was %s during creation", ErrConflict, id, cur.Status))
+		unlock()
+		return SandboxView{}, rbErr
 	}
 
 	sb.ProviderID = inst.ProviderID
@@ -255,13 +302,13 @@ func (s *SandboxService) CreateSandbox(ctx context.Context, req CreateSandboxReq
 	sb.SessionStartedAt = new(inst.StartedAt)
 	sb.UpdatedAt = time.Now().UTC()
 	if err := s.store.UpdateSandbox(ctx, sb); err != nil {
-		rbCtx, rbCancel := rollbackContext(ctx)
-		defer rbCancel()
-		_ = s.provider.Terminate(rbCtx, inst.ProviderID)
-		return SandboxView{}, err
+		rbErr := s.rollbackStart(ctx, sb, inst.ProviderID, store.SandboxStatusFailed, err)
+		unlock()
+		return SandboxView{}, rbErr
 	}
+	unlock()
 
-	// Bootstrap optional workspace source (git, tarball, or snapshot).
+	// Bootstrap optional workspace source (tarball or snapshot).
 	if req.Source != nil {
 		if err := s.bootstrapSource(ctx, sb, *req.Source, snap); err != nil {
 			rbCtx, rbCancel := rollbackContext(ctx)
@@ -274,17 +321,36 @@ func (s *SandboxService) CreateSandbox(ctx context.Context, req CreateSandboxReq
 	return s.toView(sb), nil
 }
 
+// rollbackStart records ownership before cleanup so interrupted AWS calls can be retried.
+func (s *SandboxService) rollbackStart(ctx context.Context, sb store.Sandbox, providerID string, status store.SandboxStatus, cause error) error {
+	cleanupCtx, cancel := rollbackContext(ctx)
+	defer cancel()
+	sb.Status = status
+	sb.ProviderID = providerID
+	sb.Endpoint = ""
+	sb.SessionStartedAt = nil
+	sb.UpdatedAt = time.Now().UTC()
+	if status == store.SandboxStatusArchived && providerID != "" {
+		sb.Status = store.SandboxStatusArchiving
+	} else if status == store.SandboxStatusTerminated && providerID != "" {
+		sb.Status = store.SandboxStatusTerminating
+	}
+	recordErr := s.store.UpdateSandbox(cleanupCtx, sb)
+	if providerID == "" {
+		return errors.Join(cause, recordErr)
+	}
+	if err := s.provider.Terminate(cleanupCtx, providerID); err != nil {
+		return errors.Join(cause, recordErr, err)
+	}
+	sb.Status = status
+	sb.ProviderID = ""
+	finalCtx, finish := rollbackContext(ctx)
+	defer finish()
+	return errors.Join(cause, s.store.UpdateSandbox(finalCtx, sb))
+}
+
 func (s *SandboxService) bootstrapSource(ctx context.Context, sb store.Sandbox, src protocol.Source, snap store.Snapshot) error {
 	switch src.Type {
-	case protocol.SourceTypeGit:
-		return s.daemon.doJSON(ctx, sb, http.MethodPost, "/git/clone", protocol.GitCloneRequest{
-			URL:      src.URL,
-			Revision: src.Revision,
-			Depth:    src.Depth,
-			Username: src.Username,
-			Password: src.Password,
-		}, nil)
-
 	case protocol.SourceTypeTarball:
 		if err := validateTarballURL(src.URL); err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidInput, err)
@@ -388,6 +454,9 @@ func (s *SandboxService) ArchiveSandbox(ctx context.Context, id string) (Sandbox
 	if err != nil {
 		return SandboxView{}, err
 	}
+	if sb.Status == store.SandboxStatusArchiving {
+		return s.finishArchive(ctx, sb)
+	}
 	if sb.Status == store.SandboxStatusSuspended {
 		inst, err := s.provider.Resume(ctx, sb.ProviderID)
 		if err != nil {
@@ -416,30 +485,59 @@ func (s *SandboxService) ArchiveSandbox(ctx context.Context, id string) (Sandbox
 		return SandboxView{}, fmt.Errorf("upload workspace archive: %w", err)
 	}
 
-	rbCtx, rbCancel := rollbackContext(ctx)
-	defer rbCancel()
-	if err := s.provider.Terminate(rbCtx, sb.ProviderID); err != nil {
-		s.logger.Warn("provider terminate after archive failed", "sandboxId", sb.ID, "err", err)
-	}
-
-	sb.Status = store.SandboxStatusArchived
-	sb.ProviderID = ""
-	sb.Endpoint = ""
-	sb.SessionStartedAt = nil
+	// Persist the new archive key BEFORE terminating the MicroVM so a crash or
+	// termination failure never loses track of either the S3 archive or the running VM.
+	sb.Status = store.SandboxStatusArchiving
 	sb.ArchiveS3Key = key
 	sb.UpdatedAt = time.Now().UTC()
 	if err := s.store.UpdateSandbox(ctx, sb); err != nil {
 		return SandboxView{}, err
 	}
+
+	rbCtx, rbCancel := rollbackContext(ctx)
+	defer rbCancel()
 	if prevArchiveKey != "" && prevArchiveKey != key {
 		if err := s.provider.DeleteSnapshotObject(rbCtx, prevArchiveKey); err != nil {
 			s.logger.Warn("cleanup superseded archive object failed", "sandboxId", sb.ID, "key", prevArchiveKey, "err", err)
 		}
 	}
+	return s.finishArchive(ctx, sb)
+}
+
+// RetryArchive completes a persisted checkpoint if it still needs cleanup.
+func (s *SandboxService) RetryArchive(ctx context.Context, id string) error {
+	unlock := s.lockSandbox(id)
+	defer unlock()
+	sb, err := s.getSandboxForTenant(ctx, id)
+	if err != nil || sb.Status != store.SandboxStatusArchiving {
+		return err
+	}
+	_, err = s.finishArchive(ctx, sb)
+	return err
+}
+
+func (s *SandboxService) finishArchive(ctx context.Context, sb store.Sandbox) (SandboxView, error) {
+	cleanupCtx, cancel := rollbackContext(ctx)
+	defer cancel()
+	if err := s.provider.Terminate(cleanupCtx, sb.ProviderID); err != nil {
+		return SandboxView{}, fmt.Errorf("archive termination pending: %w", err)
+	}
+	sb.Status = store.SandboxStatusArchived
+	sb.ProviderID = ""
+	sb.Endpoint = ""
+	sb.SessionStartedAt = nil
+	sb.UpdatedAt = time.Now().UTC()
+	finalCtx, finish := rollbackContext(ctx)
+	defer finish()
+	if err := s.store.UpdateSandbox(finalCtx, sb); err != nil {
+		return SandboxView{}, err
+	}
 	return s.toView(sb), nil
 }
 
 // TerminateSandbox destroys the MicroVM, deletes any rollover archive object, and marks the sandbox terminated.
+// If provider termination or S3 cleanup fails, the corresponding resource identifier is retained in the store
+// and an error is returned so callers can safely retry cleanup.
 func (s *SandboxService) TerminateSandbox(ctx context.Context, id string) error {
 	unlock := s.lockSandbox(id)
 	defer unlock()
@@ -450,23 +548,45 @@ func (s *SandboxService) TerminateSandbox(ctx context.Context, id string) error 
 	}
 	rbCtx, rbCancel := rollbackContext(ctx)
 	defer rbCancel()
+
+	sb.Status = store.SandboxStatusTerminating
+	sb.UpdatedAt = time.Now().UTC()
+	if err := s.store.UpdateSandbox(rbCtx, sb); err != nil {
+		return err
+	}
+	var cleanupErrs []error
 	if sb.ProviderID != "" {
 		if err := s.provider.Terminate(rbCtx, sb.ProviderID); err != nil {
-			s.logger.Warn("provider terminate failed", "sandboxId", id, "providerId", sb.ProviderID, "err", err)
+			s.logger.Warn("provider terminate failed; retaining providerId for retry", "sandboxId", id, "providerId", sb.ProviderID, "err", err)
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("terminate microvm %s: %w", sb.ProviderID, err))
+		} else {
+			sb.ProviderID = ""
+			sb.Endpoint = ""
+			sb.SessionStartedAt = nil
 		}
 	}
 	if sb.ArchiveS3Key != "" {
 		if err := s.provider.DeleteSnapshotObject(rbCtx, sb.ArchiveS3Key); err != nil {
-			s.logger.Warn("delete archive object on terminate failed", "sandboxId", id, "key", sb.ArchiveS3Key, "err", err)
+			s.logger.Warn("delete archive object failed; retaining archiveS3Key for retry", "sandboxId", id, "key", sb.ArchiveS3Key, "err", err)
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("delete archive %s: %w", sb.ArchiveS3Key, err))
+		} else {
+			sb.ArchiveS3Key = ""
 		}
 	}
-	sb.Status = store.SandboxStatusTerminated
-	sb.ProviderID = ""
-	sb.Endpoint = ""
-	sb.ArchiveS3Key = ""
-	sb.SessionStartedAt = nil
+
 	sb.UpdatedAt = time.Now().UTC()
-	return s.store.UpdateSandbox(ctx, sb)
+	if len(cleanupErrs) > 0 {
+		// Persist any partial cleanup progress while retaining failed resource IDs for retry.
+		if updateErr := s.store.UpdateSandbox(rbCtx, sb); updateErr != nil {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("persist partial cleanup state: %w", updateErr))
+		}
+		return errors.Join(cleanupErrs...)
+	}
+
+	sb.Status = store.SandboxStatusTerminated
+	finalCtx, finish := rollbackContext(ctx)
+	defer finish()
+	return s.store.UpdateSandbox(finalCtx, sb)
 }
 
 // ExtendTimeout updates idle timeout (bounded by MaxDurationSec) and refreshes activity timestamp.
@@ -477,6 +597,9 @@ func (s *SandboxService) ExtendTimeout(ctx context.Context, id string, idleTimeo
 	sb, err := s.getSandboxForTenant(ctx, id)
 	if err != nil {
 		return SandboxView{}, err
+	}
+	if sb.Status != store.SandboxStatusRunning && sb.Status != store.SandboxStatusSuspended && sb.Status != store.SandboxStatusArchived {
+		return SandboxView{}, fmt.Errorf("%w: cannot extend timeout for sandbox in state %q", ErrConflict, sb.Status)
 	}
 	maxAllowed := sb.MaxDurationSec
 	if maxAllowed <= 0 || maxAllowed > defaultMaxDurationSec {
@@ -646,95 +769,26 @@ func (s *SandboxService) ListDir(ctx context.Context, id, dir string) (protocol.
 	return out, nil
 }
 
-func (s *SandboxService) GitClone(ctx context.Context, id string, req protocol.GitCloneRequest) (string, error) {
-	sb, err := s.ensureRunning(ctx, id)
-	if err != nil {
-		return "", err
-	}
-	var res struct {
-		Path string `json:"path"`
-	}
-	if err := s.daemon.doJSON(ctx, sb, http.MethodPost, "/git/clone", req, &res); err != nil {
-		return "", err
-	}
-	s.touchActivity(ctx, sb.ID)
-	return res.Path, nil
-}
-
-func (s *SandboxService) GitStatus(ctx context.Context, id, dir string) (protocol.GitStatusResponse, error) {
-	sb, err := s.ensureRunning(ctx, id)
-	if err != nil {
-		return protocol.GitStatusResponse{}, err
-	}
-	path := "/git/status"
-	if dir != "" {
-		path += "?dir=" + url.QueryEscape(dir)
-	}
-	var out protocol.GitStatusResponse
-	if err := s.daemon.doJSON(ctx, sb, http.MethodGet, path, nil, &out); err != nil {
-		return protocol.GitStatusResponse{}, err
-	}
-	return out, nil
-}
-
-func (s *SandboxService) GitDiff(ctx context.Context, id, dir string) (string, error) {
-	sb, err := s.ensureRunning(ctx, id)
-	if err != nil {
-		return "", err
-	}
-	path := "/git/diff"
-	if dir != "" {
-		path += "?dir=" + url.QueryEscape(dir)
-	}
-	var out struct {
-		Diff string `json:"diff"`
-	}
-	if err := s.daemon.doJSON(ctx, sb, http.MethodGet, path, nil, &out); err != nil {
-		return "", err
-	}
-	return out.Diff, nil
-}
-
-func (s *SandboxService) GitCommit(ctx context.Context, id string, req protocol.GitCommitRequest) (protocol.GitCommitResponse, error) {
-	sb, err := s.ensureRunning(ctx, id)
-	if err != nil {
-		return protocol.GitCommitResponse{}, err
-	}
-	var out protocol.GitCommitResponse
-	if err := s.daemon.doJSON(ctx, sb, http.MethodPost, "/git/commit", req, &out); err != nil {
-		return protocol.GitCommitResponse{}, err
-	}
-	s.touchActivity(ctx, sb.ID)
-	return out, nil
-}
-
-func (s *SandboxService) GitPush(ctx context.Context, id string, req protocol.GitPushRequest) (string, error) {
-	sb, err := s.ensureRunning(ctx, id)
-	if err != nil {
-		return "", err
-	}
-	var out struct {
-		Output string `json:"output"`
-	}
-	if err := s.daemon.doJSON(ctx, sb, http.MethodPost, "/git/push", req, &out); err != nil {
-		return "", err
-	}
-	s.touchActivity(ctx, sb.ID)
-	return out.Output, nil
-}
-
 func (s *SandboxService) MountS3(ctx context.Context, id string, spec protocol.MountSpec) (protocol.MountInfo, error) {
 	if _, _, err := guest.ValidateMountSpec("", spec); err != nil {
 		return protocol.MountInfo{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 
-	sb, err := s.ensureRunning(ctx, id)
-	if err != nil {
+	if _, err := s.ensureRunning(ctx, id); err != nil {
 		return protocol.MountInfo{}, err
 	}
 
 	unlock := s.lockSandbox(id)
 	defer unlock()
+
+	// Reload under lock to guard against concurrent suspend/archive/terminate transitions.
+	sb, err := s.getSandboxForTenant(ctx, id)
+	if err != nil {
+		return protocol.MountInfo{}, err
+	}
+	if sb.Status != store.SandboxStatusRunning {
+		return protocol.MountInfo{}, fmt.Errorf("%w: sandbox %q is in state %q and cannot accept mounts", ErrConflict, id, sb.Status)
+	}
 
 	creds, err := s.provider.ScopeS3Credentials(ctx, spec)
 	if err != nil {
@@ -748,51 +802,49 @@ func (s *SandboxService) MountS3(ctx context.Context, id string, spec protocol.M
 		return protocol.MountInfo{}, err
 	}
 
-	// Reload fresh sandbox row under lock before persisting mounts.
-	latest, err := s.store.GetSandbox(ctx, id)
-	if err != nil {
-		return protocol.MountInfo{}, err
-	}
 	updated := false
-	for i := range latest.Mounts {
-		if latest.Mounts[i].Alias == spec.Alias {
-			latest.Mounts[i] = spec
+	for i := range sb.Mounts {
+		if sb.Mounts[i].Alias == spec.Alias {
+			sb.Mounts[i] = spec
 			updated = true
 			break
 		}
 	}
 	if !updated {
-		latest.Mounts = append(latest.Mounts, spec)
+		sb.Mounts = append(sb.Mounts, spec)
 	}
-	latest.UpdatedAt = time.Now().UTC()
-	if err := s.store.UpdateSandbox(ctx, latest); err != nil {
+	sb.UpdatedAt = time.Now().UTC()
+	if err := s.store.UpdateSandbox(ctx, sb); err != nil {
 		return protocol.MountInfo{}, fmt.Errorf("persist mount spec: %w", err)
 	}
 	return info, nil
 }
 
 func (s *SandboxService) UnmountS3(ctx context.Context, id, alias string) error {
-	sb, err := s.ensureRunning(ctx, id)
-	if err != nil {
+	if _, err := s.ensureRunning(ctx, id); err != nil {
 		return err
 	}
 
 	unlock := s.lockSandbox(id)
 	defer unlock()
 
+	sb, err := s.getSandboxForTenant(ctx, id)
+	if err != nil {
+		return err
+	}
+	if sb.Status != store.SandboxStatusRunning {
+		return fmt.Errorf("%w: sandbox %q is in state %q and cannot unmount", ErrConflict, id, sb.Status)
+	}
+
 	if err := s.daemon.doJSON(ctx, sb, http.MethodDelete, "/mounts/"+url.PathEscape(alias), nil, nil); err != nil {
 		return err
 	}
 
-	latest, err := s.store.GetSandbox(ctx, id)
-	if err != nil {
-		return err
-	}
-	latest.Mounts = slices.DeleteFunc(latest.Mounts, func(m protocol.MountSpec) bool {
+	sb.Mounts = slices.DeleteFunc(sb.Mounts, func(m protocol.MountSpec) bool {
 		return m.Alias == alias
 	})
-	latest.UpdatedAt = time.Now().UTC()
-	return s.store.UpdateSandbox(ctx, latest)
+	sb.UpdatedAt = time.Now().UTC()
+	return s.store.UpdateSandbox(ctx, sb)
 }
 
 func (s *SandboxService) ListMounts(ctx context.Context, id string) ([]protocol.MountInfo, error) {
@@ -841,6 +893,11 @@ func (s *SandboxService) CreateSnapshot(ctx context.Context, sandboxID, name str
 		CreatedAt:       time.Now().UTC(),
 	}
 	if err := s.store.CreateSnapshot(ctx, snap); err != nil {
+		rbCtx, rbCancel := rollbackContext(ctx)
+		defer rbCancel()
+		if delErr := s.provider.DeleteSnapshotObject(rbCtx, key); delErr != nil {
+			s.logger.Warn("cleanup orphaned snapshot object failed", "snapshotId", snapID, "key", key, "err", delErr)
+		}
 		return store.Snapshot{}, err
 	}
 	return snap, nil
@@ -889,6 +946,7 @@ func (s *SandboxService) PreviewTarget(ctx context.Context, sandboxID string, po
 	if err != nil {
 		return "", nil, err
 	}
+	s.touchActivity(ctx, sb.ID)
 	return s.provider.PreviewEndpoint(ctx, sb.ProviderID, sb.Endpoint, port)
 }
 
@@ -920,26 +978,34 @@ func (s *SandboxService) ensureRunning(ctx context.Context, id string) (store.Sa
 		if err != nil {
 			return store.Sandbox{}, err
 		}
-		sb.Status = store.SandboxStatusRunning
 		sb.Endpoint = inst.Endpoint
-		sb.LastActivityAt = time.Now().UTC()
-		sb.UpdatedAt = sb.LastActivityAt
-		if err := s.store.UpdateSandbox(ctx, sb); err != nil {
-			return store.Sandbox{}, err
-		}
-		// Remount any persisted S3 mounts with fresh STS credentials after resume.
+
+		// Remount all required Amazon S3 Files mounts BEFORE publishing running state
+		// so commands never execute against an unmounted /mnt/s3/<alias> directory.
 		for _, m := range sb.Mounts {
 			creds, err := s.provider.ScopeS3Credentials(ctx, m)
 			if err != nil {
-				s.logger.Warn("failed to refresh STS creds on resume", "sandboxId", sb.ID, "alias", m.Alias, "err", err)
-				continue
+				rbCtx, rbCancel := rollbackContext(ctx)
+				_ = s.provider.Suspend(rbCtx, sb.ProviderID)
+				rbCancel()
+				return store.Sandbox{}, fmt.Errorf("resume scope s3files creds (%s): %w", m.Alias, err)
 			}
 			if err := s.daemon.doJSON(ctx, sb, http.MethodPost, "/mounts", protocol.MountWithCreds{
 				Spec:        m,
 				Credentials: creds,
 			}, nil); err != nil {
-				s.logger.Warn("failed to remount S3 on resume", "sandboxId", sb.ID, "alias", m.Alias, "err", err)
+				rbCtx, rbCancel := rollbackContext(ctx)
+				_ = s.provider.Suspend(rbCtx, sb.ProviderID)
+				rbCancel()
+				return store.Sandbox{}, fmt.Errorf("resume remount s3files (%s): %w", m.Alias, err)
 			}
+		}
+
+		sb.Status = store.SandboxStatusRunning
+		sb.LastActivityAt = time.Now().UTC()
+		sb.UpdatedAt = sb.LastActivityAt
+		if err := s.store.UpdateSandbox(ctx, sb); err != nil {
+			return store.Sandbox{}, err
 		}
 		return sb, nil
 
@@ -952,6 +1018,10 @@ func (s *SandboxService) ensureRunning(ctx context.Context, id string) (store.Sa
 }
 
 func (s *SandboxService) rehydrateArchivedLocked(ctx context.Context, sb store.Sandbox) (store.Sandbox, error) {
+	if !s.isImageAllowed(sb.Image) {
+		return store.Sandbox{}, fmt.Errorf("%w: image %q is not in the approved image allowlist", ErrForbidden, sb.Image)
+	}
+
 	mountsWithCreds := make([]protocol.MountWithCreds, 0, len(sb.Mounts))
 	for _, m := range sb.Mounts {
 		creds, err := s.provider.ScopeS3Credentials(ctx, m)
@@ -960,6 +1030,27 @@ func (s *SandboxService) rehydrateArchivedLocked(ctx context.Context, sb store.S
 		}
 		mountsWithCreds = append(mountsWithCreds, protocol.MountWithCreds{Spec: m, Credentials: creds})
 	}
+
+	// Atomically reserve an active sandbox quota slot by transitioning archived -> creating.
+	s.createMu.Lock()
+	if s.cfg.MaxActiveSandboxes > 0 {
+		active, err := s.store.CountActiveSandboxes(ctx)
+		if err != nil {
+			s.createMu.Unlock()
+			return store.Sandbox{}, fmt.Errorf("check active sandbox quota: %w", err)
+		}
+		if active >= s.cfg.MaxActiveSandboxes {
+			s.createMu.Unlock()
+			return store.Sandbox{}, fmt.Errorf("%w: active sandbox quota (%d) reached", ErrConflict, s.cfg.MaxActiveSandboxes)
+		}
+	}
+	sb.Status = store.SandboxStatusCreating
+	sb.UpdatedAt = time.Now().UTC()
+	if err := s.store.UpdateSandbox(ctx, sb); err != nil {
+		s.createMu.Unlock()
+		return store.Sandbox{}, fmt.Errorf("reserve rehydration slot: %w", err)
+	}
+	s.createMu.Unlock()
 
 	secret := rand.Text() + rand.Text()
 	inst, err := s.provider.Start(ctx, provider.StartSpec{
@@ -974,7 +1065,7 @@ func (s *SandboxService) rehydrateArchivedLocked(ctx context.Context, sb store.S
 		},
 	})
 	if err != nil {
-		return store.Sandbox{}, fmt.Errorf("rehydrate start microvm: %w", err)
+		return store.Sandbox{}, s.rollbackStart(ctx, sb, inst.ProviderID, store.SandboxStatusArchived, fmt.Errorf("rehydrate start microvm: %w", err))
 	}
 
 	sb.ProviderID = inst.ProviderID
@@ -988,26 +1079,17 @@ func (s *SandboxService) rehydrateArchivedLocked(ctx context.Context, sb store.S
 	if sb.ArchiveS3Key != "" {
 		getURL, err := s.provider.PresignSnapshotDownload(ctx, sb.ArchiveS3Key)
 		if err != nil {
-			rbCtx, rbCancel := rollbackContext(ctx)
-			defer rbCancel()
-			_ = s.provider.Terminate(rbCtx, inst.ProviderID)
-			return store.Sandbox{}, err
+			return store.Sandbox{}, s.rollbackStart(ctx, sb, inst.ProviderID, store.SandboxStatusArchived, err)
 		}
 		if err := s.daemon.doJSON(ctx, sb, http.MethodPost, "/snapshot/restore", protocol.SnapshotTransferRequest{
 			PresignedURL: getURL,
 		}, nil); err != nil {
-			rbCtx, rbCancel := rollbackContext(ctx)
-			defer rbCancel()
-			_ = s.provider.Terminate(rbCtx, inst.ProviderID)
-			return store.Sandbox{}, fmt.Errorf("rehydrate restore archive: %w", err)
+			return store.Sandbox{}, s.rollbackStart(ctx, sb, inst.ProviderID, store.SandboxStatusArchived, fmt.Errorf("rehydrate restore archive: %w", err))
 		}
 	}
 
 	if err := s.store.UpdateSandbox(ctx, sb); err != nil {
-		rbCtx, rbCancel := rollbackContext(ctx)
-		defer rbCancel()
-		_ = s.provider.Terminate(rbCtx, inst.ProviderID)
-		return store.Sandbox{}, err
+		return store.Sandbox{}, s.rollbackStart(ctx, sb, inst.ProviderID, store.SandboxStatusArchived, err)
 	}
 	return sb, nil
 }
@@ -1087,7 +1169,15 @@ func newSSRFSafeHTTPClient() *http.Client {
 			if len(ips) == 0 {
 				return nil, fmt.Errorf("no IP addresses found for %q", host)
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+			var lastErr error
+			for _, ip := range ips {
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
 		},
 	}
 	return &http.Client{

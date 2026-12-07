@@ -9,7 +9,6 @@ const HeaderDaemonSecret = "X-Airlock-Secret"
 type SourceType string
 
 const (
-	SourceTypeGit      SourceType = "git"
 	SourceTypeTarball  SourceType = "tarball"
 	SourceTypeSnapshot SourceType = "snapshot"
 )
@@ -18,21 +17,18 @@ const (
 type Source struct {
 	Type       SourceType `json:"type"`
 	URL        string     `json:"url,omitempty"`
-	Revision   string     `json:"revision,omitempty"`
-	Depth      int        `json:"depth,omitempty"`
-	Username   string     `json:"username,omitempty"`
-	Password   string     `json:"password,omitempty"`
 	SnapshotID string     `json:"snapshotId,omitempty"`
 }
 
-// MountSpec describes an S3 bucket/prefix mount attached to a sandbox.
+// MountSpec describes an Amazon S3 Files filesystem mount attached to a sandbox.
 type MountSpec struct {
-	Alias  string `json:"alias"`
-	Bucket string `json:"bucket"`
-	Prefix string `json:"prefix,omitempty"`
-	Path   string `json:"path,omitempty"` // Must reside under /mnt/s3/<alias>
-	Mode   string `json:"mode,omitempty"` // "ro" (default) or "rw"
-	Region string `json:"region,omitempty"`
+	Alias         string `json:"alias"`
+	FileSystemID  string `json:"fileSystemId"`
+	AccessPointID string `json:"accessPointId,omitempty"`
+	Subpath       string `json:"subpath,omitempty"`
+	Path          string `json:"path,omitempty"` // Must reside under /mnt/s3/<alias>
+	Mode          string `json:"mode,omitempty"` // "ro" (default) or "rw"
+	Region        string `json:"region,omitempty"`
 }
 
 // STSCredentials holds temporary AWS credentials scoped to a single S3 mount.
@@ -138,67 +134,20 @@ type FileEntry struct {
 
 // FileListResponse is returned by fs/list.
 type FileListResponse struct {
-	Path    string      `json:"path"`
-	Entries []FileEntry `json:"entries"`
+	Path      string      `json:"path"`
+	Entries   []FileEntry `json:"entries"`
+	Truncated bool        `json:"truncated,omitempty"`
 }
 
-// GitCloneRequest clones a repository inside the sandbox.
-type GitCloneRequest struct {
-	URL         string `json:"url"`
-	Dest        string `json:"dest,omitempty"`
-	Revision    string `json:"revision,omitempty"`
-	Depth       int    `json:"depth,omitempty"`
-	FullHistory bool   `json:"fullHistory,omitempty"`
-	Username    string `json:"username,omitempty"`
-	Password    string `json:"password,omitempty"`
-}
-
-// GitStatusResponse summarizes git status in a sandbox directory.
-type GitStatusResponse struct {
-	Branch    string   `json:"branch"`
-	Head      string   `json:"head"`
-	Clean     bool     `json:"clean"`
-	Modified  []string `json:"modified,omitempty"`
-	Added     []string `json:"added,omitempty"`
-	Deleted   []string `json:"deleted,omitempty"`
-	Renamed   []string `json:"renamed,omitempty"`
-	Unmerged  []string `json:"unmerged,omitempty"`
-	Untracked []string `json:"untracked,omitempty"`
-}
-
-// GitCommitRequest stages and commits files in the sandbox repo.
-type GitCommitRequest struct {
-	Dir         string   `json:"dir,omitempty"`
-	Message     string   `json:"message"`
-	Paths       []string `json:"paths,omitempty"` // Empty => stage all (-A)
-	AuthorName  string   `json:"authorName,omitempty"`
-	AuthorEmail string   `json:"authorEmail,omitempty"`
-}
-
-// GitCommitResponse returns the created commit hash.
-type GitCommitResponse struct {
-	CommitSHA string `json:"commitSha"`
-	Output    string `json:"output"`
-}
-
-// GitPushRequest pushes commits using ephemeral credentials.
-type GitPushRequest struct {
-	Dir      string `json:"dir,omitempty"`
-	Remote   string `json:"remote,omitempty"`
-	Branch   string `json:"branch,omitempty"`
-	Force    bool   `json:"force,omitempty"`
-	Username string `json:"username,omitempty"`
-	Password string `json:"password,omitempty"`
-}
-
-// MountInfo describes an active S3 mount inside the MicroVM.
+// MountInfo describes an active Amazon S3 Files mount inside the MicroVM.
 type MountInfo struct {
-	Alias     string    `json:"alias"`
-	Bucket    string    `json:"bucket"`
-	Prefix    string    `json:"prefix,omitempty"`
-	Path      string    `json:"path"`
-	Mode      string    `json:"mode"`
-	MountedAt time.Time `json:"mountedAt,omitzero"`
+	Alias         string    `json:"alias"`
+	FileSystemID  string    `json:"fileSystemId"`
+	AccessPointID string    `json:"accessPointId,omitempty"`
+	Subpath       string    `json:"subpath,omitempty"`
+	Path          string    `json:"path"`
+	Mode          string    `json:"mode"`
+	MountedAt     time.Time `json:"mountedAt,omitzero"`
 }
 
 // SnapshotTransferRequest instructs airlockd to upload or restore /workspace via a presigned URL.

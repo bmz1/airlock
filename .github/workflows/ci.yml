@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   test-and-build:
-    name: Vet, Test (Race), & Build
+    name: Format, Vet, Test (Race), & Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -25,24 +25,41 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.27"
+          go-version-file: go.mod
           check-latest: true
           cache: true
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
 
       - name: Static analysis (Linux & macOS targets)
         run: |
           go vet ./...
           GOOS=linux GOARCH=amd64 go vet ./...
+          GOOS=linux GOARCH=arm64 go vet ./...
           GOOS=darwin GOARCH=arm64 go vet ./...
 
       - name: Run tests with race detector
         run: go test -race -count=1 -v ./...
 
-      - name: Build binaries & static Linux guest daemon
+      - name: Verify the Linux guest command privilege drop
+        run: |
+          go test -c -o "$RUNNER_TEMP/guest.test" ./internal/guest
+          sudo "$RUNNER_TEMP/guest.test" -test.run '^TestRootGuestCommand$' -test.v
+
+      - name: Build binaries & static Linux guest daemons
         run: |
           make build
           make build-linux-daemon
           test -s bin/airlockd-linux-amd64
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/airlockd-linux-arm64 ./cmd/airlockd
+          test -s bin/airlockd-linux-arm64
 
   vulncheck:
     name: Go Vulnerability Check
@@ -54,7 +71,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.27"
+          go-version-file: go.mod
           check-latest: true
           cache: true
 

@@ -21,12 +21,14 @@ var ErrNotFound = errors.New("not found")
 type SandboxStatus string
 
 const (
-	SandboxStatusCreating   SandboxStatus = "creating"
-	SandboxStatusRunning    SandboxStatus = "running"
-	SandboxStatusSuspended  SandboxStatus = "suspended"
-	SandboxStatusArchived   SandboxStatus = "archived"
-	SandboxStatusTerminated SandboxStatus = "terminated"
-	SandboxStatusFailed     SandboxStatus = "failed"
+	SandboxStatusCreating    SandboxStatus = "creating"
+	SandboxStatusRunning     SandboxStatus = "running"
+	SandboxStatusSuspended   SandboxStatus = "suspended"
+	SandboxStatusArchiving   SandboxStatus = "archiving"
+	SandboxStatusArchived    SandboxStatus = "archived"
+	SandboxStatusTerminating SandboxStatus = "terminating"
+	SandboxStatusTerminated  SandboxStatus = "terminated"
+	SandboxStatusFailed      SandboxStatus = "failed"
 )
 
 // Sandbox is the persistent logical sandbox entity (survives across 8h MicroVM rollovers).
@@ -210,12 +212,13 @@ func (s *SQLiteStore) ListSandboxes(ctx context.Context, status SandboxStatus) (
 	return out, rows.Err()
 }
 
-// CountActiveSandboxes returns the number of sandboxes in creating, running, or suspended states.
+// CountActiveSandboxes returns the number of sandboxes holding compute or awaiting VM cleanup
+// (creating, running, suspended, archiving, or failed/terminating with a non-empty provider_id).
 func (s *SQLiteStore) CountActiveSandboxes(ctx context.Context) (int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM sandboxes WHERE status IN (?, ?, ?)
-	`, string(SandboxStatusCreating), string(SandboxStatusRunning), string(SandboxStatusSuspended)).Scan(&count)
+		SELECT COUNT(*) FROM sandboxes WHERE status IN (?, ?, ?, ?) OR (status IN (?, ?) AND provider_id != '')
+	`, string(SandboxStatusCreating), string(SandboxStatusRunning), string(SandboxStatusSuspended), string(SandboxStatusArchiving), string(SandboxStatusFailed), string(SandboxStatusTerminating)).Scan(&count)
 	return count, err
 }
 

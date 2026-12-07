@@ -46,6 +46,11 @@ func (f *fakeLifecycle) ArchiveSandbox(_ context.Context, id string) (core.Sandb
 	return core.SandboxView{}, nil
 }
 
+func (f *fakeLifecycle) RetryArchive(ctx context.Context, id string) error {
+	_, err := f.ArchiveSandbox(ctx, id)
+	return err
+}
+
 func (f *fakeLifecycle) TerminateSandbox(_ context.Context, id string) error {
 	f.mu.Lock()
 	f.terminated = append(f.terminated, id)
@@ -109,8 +114,23 @@ func TestReaperIdleSuspendAnd8HourRollover(t *testing.T) {
 			t.Fatalf("did not expect rollover archive at 90s, got %d", gotArchived)
 		}
 
-		// Advance fake clock to 46 minutes (within 15m rollover lead of 1h maxDuration).
+		// Advance fake clock to 46 minutes (within 15m rollover lead of 1h maxDuration for persistent).
 		time.Sleep(45 * time.Minute)
+		synctest.Wait()
+
+		mgr.mu.Lock()
+		gotArchived46 := len(mgr.archived)
+		gotTerm46 := len(mgr.terminated)
+		mgr.mu.Unlock()
+		if gotArchived46 == 0 {
+			t.Fatal("expected persistent sandbox to be archived before max duration")
+		}
+		if gotTerm46 != 0 {
+			t.Fatalf("did not expect ephemeral sandbox to be terminated 15m early, got %d", gotTerm46)
+		}
+
+		// Advance fake clock past 1h hardDeadline: ephemeral sandbox should now be terminated.
+		time.Sleep(16 * time.Minute)
 		synctest.Wait()
 
 		cancel()
@@ -118,11 +138,8 @@ func TestReaperIdleSuspendAnd8HourRollover(t *testing.T) {
 
 		mgr.mu.Lock()
 		defer mgr.mu.Unlock()
-		if len(mgr.archived) == 0 {
-			t.Fatal("expected persistent sandbox to be archived before max duration")
-		}
 		if len(mgr.terminated) == 0 {
-			t.Fatal("expected ephemeral sandbox to be terminated before max duration")
+			t.Fatal("expected ephemeral sandbox to be terminated at max duration")
 		}
 	})
 }

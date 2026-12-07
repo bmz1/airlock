@@ -71,8 +71,6 @@ func cmdCreate(ctx context.Context, baseURL, apiKey string, args []string) error
 	fs := flag.NewFlagSet("create", flag.ExitOnError)
 	name := fs.String("name", "", "sandbox name")
 	image := fs.String("image", "", "microvm image ARN or alias")
-	gitURL := fs.String("git", "", "git repository URL to clone")
-	revision := fs.String("revision", "", "git branch or tag")
 	snapshotID := fs.String("snapshot", "", "snapshot ID to fork from")
 	_ = fs.Parse(args)
 
@@ -82,8 +80,6 @@ func cmdCreate(ctx context.Context, baseURL, apiKey string, args []string) error
 	}
 	if *snapshotID != "" {
 		payload["source"] = map[string]any{"type": "snapshot", "snapshotId": *snapshotID}
-	} else if *gitURL != "" {
-		payload["source"] = map[string]any{"type": "git", "url": *gitURL, "revision": *revision}
 	}
 	return doAndPrint(ctx, http.MethodPost, baseURL+"/v2/sandboxes", apiKey, payload)
 }
@@ -152,7 +148,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `Airlock CLI — Manage AWS Lambda MicroVM sandboxes
 
 Usage:
-  airlock create [--name NAME] [--image ARN] [--git URL] [--revision REV] [--snapshot ID]
+  airlock create [--name NAME] [--image ARN] [--snapshot ID]
   airlock list
   airlock exec <sandboxId> <command> [args...]
   airlock suspend <sandboxId>
@@ -163,6 +159,6 @@ Usage:
 
 Env:
   AIRLOCK_URL     Control plane URL (default: http://127.0.0.1:8088)
-  AIRLOCK_API_KEY Optional Bearer API key
+  AIRLOCK_API_KEY Bearer API key (required unless server uses --insecure-dev)
 `)
 }

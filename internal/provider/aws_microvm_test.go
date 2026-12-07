@@ -11,12 +11,14 @@ import (
 	"github.com/bmz1/airlock/internal/provider"
 )
 
-func TestBuildMountSessionPolicyPrefixIsolation(t *testing.T) {
+func TestBuildMountSessionPolicyS3FilesIsolation(t *testing.T) {
 	policyJSON, err := provider.BuildMountSessionPolicy(protocol.MountSpec{
-		Alias:  "team",
-		Bucket: "shared-bucket",
-		Prefix: "team-a",
-		Mode:   "ro",
+		Alias:         "datasets",
+		FileSystemID:  "fs-0123456789abcdef0",
+		AccessPointID: "fsap-0123456789abcdef0",
+		Subpath:       "team-a",
+		Mode:          "ro",
+		Region:        "us-east-1",
 	})
 	if err != nil {
 		t.Fatalf("BuildMountSessionPolicy: %v", err)
@@ -33,32 +35,58 @@ func TestBuildMountSessionPolicyPrefixIsolation(t *testing.T) {
 		t.Fatalf("unmarshal policy: %v", err)
 	}
 	if len(doc.Statement) != 2 {
-		t.Fatalf("expected 2 statements, got %d", len(doc.Statement))
+		t.Fatalf("expected 2 statements (client + endpoint), got %d", len(doc.Statement))
 	}
 
-	// Trailing slash is mandatory so "team-a" cannot match sibling "team-a-secrets/*".
-	objStmt := doc.Statement[1]
-	wantResource := "arn:aws:s3:::shared-bucket/team-a/*"
-	if objStmt.Resource != wantResource {
-		t.Fatalf("object resource = %q, want %q", objStmt.Resource, wantResource)
+	stmt := doc.Statement[0]
+	wantResource := "arn:aws:s3files:us-east-1:*:file-system/fs-0123456789abcdef0"
+	if stmt.Resource != wantResource {
+		t.Fatalf("resource = %q, want %q", stmt.Resource, wantResource)
 	}
-	if slices.Contains(objStmt.Action, "s3:PutObject") {
-		t.Fatalf("ro mode must not grant PutObject: %v", objStmt.Action)
+	if slices.Contains(stmt.Action, "s3files:ClientWrite") {
+		t.Fatalf("ro mode must not grant s3files:ClientWrite: %v", stmt.Action)
+	}
+	if _, ok := stmt.Condition["ArnLike"]; !ok {
+		t.Fatalf("expected ArnLike AccessPointArn condition, got %+v", stmt.Condition)
+	}
+	if !slices.Contains(doc.Statement[1].Action, "s3files-endpoint:*") {
+		t.Fatalf("expected s3files-endpoint:* in second statement, got %v", doc.Statement[1].Action)
+	}
+
+	// rw mode grants ClientWrite.
+	rwJSON, err := provider.BuildMountSessionPolicy(protocol.MountSpec{
+		Alias:        "out",
+		FileSystemID: "fs-0123456789abcdef0",
+		Mode:         "rw",
+	})
+	if err != nil {
+		t.Fatalf("rw BuildMountSessionPolicy: %v", err)
+	}
+	if err := json.Unmarshal([]byte(rwJSON), &doc); err != nil {
+		t.Fatalf("unmarshal rw policy: %v", err)
+	}
+	if !slices.Contains(doc.Statement[0].Action, "s3files:ClientWrite") {
+		t.Fatalf("rw mode must grant s3files:ClientWrite: %v", doc.Statement[0].Action)
 	}
 
 	// Reject invalid mode.
 	if _, err := provider.BuildMountSessionPolicy(protocol.MountSpec{
-		Alias: "bad", Bucket: "shared-bucket", Mode: "RO",
+		Alias: "bad", FileSystemID: "fs-0123456789abcdef0", Mode: "RO",
 	}); err == nil {
 		t.Error("expected invalid mode to fail")
 	}
 
-	// Reject IAM wildcard / policy-variable / traversal injection in Prefix.
-	for _, badPrefix := range []string{"*", "team-a*", "team-?", "${aws:username}", "a/../b", `a\b`} {
-		if _, err := provider.BuildMountSessionPolicy(protocol.MountSpec{
-			Alias: "bad", Bucket: "shared-bucket", Prefix: badPrefix, Mode: "ro",
-		}); err == nil {
-			t.Errorf("expected BuildMountSessionPolicy to reject prefix %q", badPrefix)
+	// Reject malformed filesystem IDs, access points, regions, and subpaths.
+	for _, bad := range []protocol.MountSpec{
+		{Alias: "bad", FileSystemID: "fs-*"},
+		{Alias: "bad", FileSystemID: "my-bucket"},
+		{Alias: "bad", FileSystemID: "fs-0123456789abcdef0", AccessPointID: "fsap-bad*"},
+		{Alias: "bad", FileSystemID: "fs-0123456789abcdef0", Subpath: "a/../b"},
+		{Alias: "bad", FileSystemID: "fs-0123456789abcdef0", Subpath: "a,rw"},
+		{Alias: "bad", FileSystemID: "fs-0123456789abcdef0", Region: "us-east-1,rw"},
+	} {
+		if _, err := provider.BuildMountSessionPolicy(bad); err == nil {
+			t.Errorf("expected BuildMountSessionPolicy to reject %+v", bad)
 		}
 	}
 }
@@ -67,7 +95,7 @@ func TestAWSMicroVMProviderGuards(t *testing.T) {
 	p := provider.NewAWSMicroVMProvider(provider.AWSConfig{
 		AWSConfig:          aws.Config{Region: "us-east-1"},
 		MountAssumeRoleARN: "arn:aws:iam::123456789012:role/mount",
-		// Intentionally empty AllowedS3Buckets to verify fail-closed behavior.
+		// Intentionally empty AllowedS3FileSystems to verify fail-closed behavior.
 	})
 
 	if _, err := p.AuthHeaders(t.Context(), "vm-1", provider.InternalHookPort); err == nil {
@@ -77,23 +105,21 @@ func TestAWSMicroVMProviderGuards(t *testing.T) {
 		t.Error("expected port 70000 to be rejected")
 	}
 	if _, err := p.ScopeS3Credentials(t.Context(), protocol.MountSpec{
-		Alias:  "data",
-		Bucket: "any-bucket",
+		Alias:        "data",
+		FileSystemID: "fs-0123456789abcdef0",
 	}); err == nil {
-		t.Error("expected ScopeS3Credentials to fail closed when AllowedS3Buckets is empty")
+		t.Error("expected ScopeS3Credentials to fail closed when AllowedS3FileSystems is empty")
 	}
 
-	// SnapshotBucket must NEVER be mountable even if misconfigured in AllowedS3Buckets.
-	pWithSnap := provider.NewAWSMicroVMProvider(provider.AWSConfig{
-		AWSConfig:          aws.Config{Region: "us-east-1"},
-		MountAssumeRoleARN: "arn:aws:iam::123456789012:role/mount",
-		SnapshotBucket:     "airlock-state-internal",
-		AllowedS3Buckets:   []string{"airlock-state-internal", "user-data-bucket"},
+	pAllowed := provider.NewAWSMicroVMProvider(provider.AWSConfig{
+		AWSConfig:            aws.Config{Region: "us-east-1"},
+		MountAssumeRoleARN:   "arn:aws:iam::123456789012:role/mount",
+		AllowedS3FileSystems: []string{"fs-0123456789abcdef0"},
 	})
-	if _, err := pWithSnap.ScopeS3Credentials(t.Context(), protocol.MountSpec{
-		Alias:  "state",
-		Bucket: "airlock-state-internal",
+	if _, err := pAllowed.ScopeS3Credentials(t.Context(), protocol.MountSpec{
+		Alias:        "other",
+		FileSystemID: "fs-fedcba9876543210",
 	}); err == nil {
-		t.Error("expected SnapshotBucket mount to be explicitly denied")
+		t.Error("expected unallowlisted fileSystemId to be denied")
 	}
 }

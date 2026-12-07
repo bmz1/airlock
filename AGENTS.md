@@ -27,12 +27,12 @@ Always run `go vet ./... && go test -race ./...` after code changes. When modify
 
 ```text
 internal/protocol   Wire types shared between airlock-server and airlockd
-internal/guest      In-MicroVM daemon: ProcessManager, os.Root FSManager, GitManager, MountManager, SnapshotManager
+internal/guest      In-MicroVM daemon: ProcessManager, os.Root FSManager, MountManager, SnapshotManager
 internal/store      SQLite (WAL) persistence for sandboxes & snapshots
 internal/provider   Provider interface + AWSMicroVMProvider (aws-sdk-go-v2/service/lambdamicrovms) + LocalProvider
 internal/core       SandboxService — single source of truth shared by REST, MCP, Proxy, and Reaper
 internal/api        REST handlers (stdlib http.ServeMux) and shared RequireBearer middleware
-internal/mcpserver  Streamable HTTP MCP server (11 tools, Stateless: true)
+internal/mcpserver  Streamable HTTP MCP server (10 tools, Stateless: true)
 internal/proxy      Preview port ReverseProxy ({port}-{id}.{domain} and /preview/{id}/{port}/*)
 internal/reaper     Idle auto-suspend and pre-8h AWS rollover archival
 ```
@@ -43,17 +43,18 @@ internal/reaper     Idle auto-suspend and pre-8h AWS rollover archival
 
 ## Non-Negotiable Security & Concurrency Invariants
 
-1. **Workspace confinement (`os.Root`)**: All filesystem reads/writes, `mkdir`, `list`, tar extraction, `exec`/`git` directory prep, and snapshot uploads/restores in `internal/guest` must operate through `os.OpenRoot(workspaceDir)` with decompressed-stream and size/entry caps intact, chowning created files/dirs to `sandboxUser` when running as root. Never revert to unchecked `filepath.Join` or host-absolute paths.
+1. **Workspace confinement (`os.Root`)**: All filesystem reads/writes, `mkdir`, `list`, tar extraction, `exec` directory prep, and snapshot uploads/restores in `internal/guest` must operate through `os.OpenRoot(workspaceDir)` with decompressed-stream and size/entry caps intact, chowning created files/dirs to `sandboxUser` when running as root. Never revert to unchecked `filepath.Join` or host-absolute paths.
 2. **Fail-closed privilege drop, auth, & guest isolation**:
-   - `internal/guest/proc_linux.go` must fail closed if running as `uid=0` without `setpriv` (`--no-new-privs`, `--bounding-set=-all`, `--inh-caps=-all`, `--clear-groups`) and a valid non-root `sandbox` user.
+   - `internal/guest/proc_linux.go` must fail closed if running as `uid=0` without `setpriv` (`--no-new-privs`, `--bounding-set=-all`, `--inh-caps=-all`, `--clear-groups`) and `env`, must pass ONLY a hardcoded minimal root env to `setpriv` (never user env vars like `LD_PRELOAD`), and must apply user env via `env -i` only after privilege drop.
    - `internal/guest/server.go` must reject data-plane requests when `daemonSecret == ""` and seal `/aws/lambda-microvms/runtime/v1/run` after first initialization (`409 Conflict`).
-   - `cmd/airlockd` must install the `nftables`/`iptables` `skuid` guard blocking `sandbox` UID access to `:8080` and `:9000`.
+   - `cmd/airlockd` must install the `nftables`/`iptables` local-address (`fib daddr type local`) `skuid` guard blocking `sandbox` UID access to local `:8080` and `:9000`.
    - `internal/api/router.go` (`RequireAuth`/`RequireBearer`) must fail closed when no API key or tenant key is configured (unless `AllowUnauthenticated` is explicitly set), and enforce `HostAndOriginGuard` (`http.CrossOriginProtection` + `Host` allowlist).
-   - `internal/provider/aws_microvm.go` must fail closed when `AIRLOCK_ALLOWED_S3_BUCKETS` is empty, always deny `SnapshotBucket`, reject `*`/`?`/`$`/`\`/`..` in S3 prefixes, and enforce a trailing `/` on non-empty S3 IAM prefix policies (`arn:aws:s3:::bucket/prefix/*`).
+   - `internal/core/service.go` must enforce `AllowedImages` (defaulting fail-closed to `[DefaultImage]`) before launching or rehydrating any MicroVM, reserve `MaxActiveSandboxes` atomically on both `CreateSandbox` and `rehydrateArchivedLocked`, persist `ArchiveS3Key` before terminating VMs, and retain `ProviderID`/`ArchiveS3Key` on failed cleanup so retries can finish cleanly.
+   - `internal/provider/aws_microvm.go` must fail closed when `AIRLOCK_ALLOWED_S3FILES_IDS` is empty, validate `fs-*` / `fsap-*` / subpath / region against mount-option injection, and scope STS session policies to the exact Amazon S3 Files ARN (`s3files:ClientMount` + `s3files-endpoint:*`, adding `s3files:ClientWrite` only for `rw`).
+   - `internal/guest/mount.go` must prepare and verify mountpoints via `os.OpenRoot(baseMountDir)` under root-owned `/mnt/s3` (`0755 root:root`).
 3. **Port & preview isolation**: Never allow port `9000` (AWS lifecycle hooks) in `CreateMicrovmAuthToken` or user-declared `ports`, never allow port `8080` in user-declared `ports`, verify `slices.Contains(sb.Ports, port)` before waking suspended VMs in `PreviewTarget`, and always strip `Authorization`, `Proxy-Authorization`, `Cookie`, and `X-Airlock-Secret` headers in `PreviewProxy`.
 4. **Subprocess & credential safety**:
-   - Always reject leading `-` arguments, pass `--` before positional args in `git` and `mount-s3`, and disable repo hooks/fsmonitor (`-c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper=`) in `GitManager`.
-   - Never embed Git tokens in remote URLs or `.git/config`; use the ephemeral `0o700` `GIT_ASKPASS` helper.
+   - Always reject leading `-` arguments and pass `--` before positional args in `mount`/`umount`.
    - Never pass `AIRLOCK_*` or AWS STS env vars to user child processes (`buildSanitizedEnv`).
    - Keep `newSSRFSafeHTTPClient()` (`IsRestrictedIP`) blocking all non-global-unicast/special-purpose CIDRs (including `0.0.0.0/8`, `100.64.0.0/10`, and NAT64 `64:ff9b::/96`).
 5. **Lifecycle, tenancy, & streaming safety**:
@@ -66,7 +67,7 @@ internal/reaper     Idle auto-suspend and pre-8h AWS rollover archival
 
 ## Go & Dependency Conventions
 
-- Follow the workspace Go skill at `.agents/skills/go/SKILL.md` (and `references/`). The module floor is **`go 1.27.3`**.
+- The module floor is **`go 1.27.3`**.
 - **Prefer the Go standard library**:
   - Use `net/http.ServeMux` (`r.PathValue`), `os.Root`, `errors.AsType`, `errors.Is(err, fs.ErrNotExist)`, `sync.WaitGroup.Go`, `new(expr)`, `slices`/`maps`/`cmp.Or`, `strings.CutPrefix`, `crypto/rand.Text()`, and `signal.NotifyContext`.
   - Do **not** add third-party HTTP routers (`chi`, `gin`, etc.) or UUID libraries.
@@ -83,4 +84,4 @@ internal/reaper     Idle auto-suspend and pre-8h AWS rollover archival
 - Add focused unit tests alongside modified `internal/*` packages.
 - Use `testing/synctest` for time-based tests (see `internal/reaper/reaper_test.go`) instead of real sleeps.
 - Use `t.Context()`, `t.Cleanup(...)`, and `srv.Client()` in tests; never rely on `http.DefaultClient` or listen-close-rebind port tricks.
-- Keep `internal/api/integration_test.go` passing end-to-end across REST, Git, snapshots, archive/rehydration, preview proxy, Bearer auth, SSRF rejection, and Streamable HTTP MCP under `-race`.
+- Keep `internal/api/integration_test.go` passing end-to-end across REST, snapshots, archive/rehydration, preview proxy, Bearer auth, SSRF rejection, and Streamable HTTP MCP under `-race`.

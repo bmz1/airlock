@@ -26,14 +26,14 @@ type Server struct {
 	logger       *slog.Logger
 	workspaceDir string
 
-	mu           sync.RWMutex
-	sandboxID    string
-	daemonSecret string
-	runSealed    bool
+	mu            sync.RWMutex
+	sandboxID     string
+	daemonSecret  string
+	runSealed     bool
+	runInProgress bool
 
 	procs     *ProcessManager
 	fs        *FSManager
-	git       *GitManager
 	mounts    *MountManager
 	snapshots *SnapshotManager
 }
@@ -66,7 +66,6 @@ func NewServer(cfg Config) (*Server, error) {
 		daemonSecret: cfg.DaemonSecret,
 		procs:        NewProcessManager(fsMgr, cfg.SandboxUser),
 		fs:           fsMgr,
-		git:          NewGitManager(fsMgr, cfg.SandboxUser),
 		mounts:       NewMountManager(cfg.BaseMountDir, cfg.SandboxUser),
 		snapshots:    NewSnapshotManager(fsMgr),
 	}, nil
@@ -106,14 +105,7 @@ func (s *Server) DataHandler() http.Handler {
 	authed.HandleFunc("POST /fs/mkdir", s.handleMkdir)
 	authed.HandleFunc("GET /fs/list", s.handleListDir)
 
-	// Git
-	authed.HandleFunc("POST /git/clone", s.handleGitClone)
-	authed.HandleFunc("GET /git/status", s.handleGitStatus)
-	authed.HandleFunc("GET /git/diff", s.handleGitDiff)
-	authed.HandleFunc("POST /git/commit", s.handleGitCommit)
-	authed.HandleFunc("POST /git/push", s.handleGitPush)
-
-	// S3 Mounts
+	// S3 Files Mounts
 	authed.HandleFunc("GET /mounts", s.handleListMounts)
 	authed.HandleFunc("POST /mounts", s.handleMount)
 	authed.HandleFunc("DELETE /mounts/{alias}", s.handleUnmount)
@@ -163,33 +155,52 @@ func (s *Server) handleRunHook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "run hook already completed")
 		return
 	}
+	if s.runInProgress {
+		s.mu.Unlock()
+		writeError(w, http.StatusConflict, "run hook already in progress")
+		return
+	}
 	nextSecret := cmp.Or(payload.DaemonSecret, s.daemonSecret)
 	if nextSecret == "" {
 		s.mu.Unlock()
 		writeError(w, http.StatusBadRequest, "daemonSecret is required")
 		return
 	}
+	s.runInProgress = true
+	s.mu.Unlock()
+
+	// Complete all required initial mounts BEFORE sealing /run or publishing daemonSecret
+	// so failed initialization remains retryable and :8080 stays gated until storage is ready.
+	for _, m := range payload.Mounts {
+		if _, err := s.mounts.Mount(r.Context(), m); err != nil {
+			_ = s.mounts.UnmountAll(r.Context())
+			s.mu.Lock()
+			s.runInProgress = false
+			s.mu.Unlock()
+			s.logger.Error("initial s3files mount failed", "alias", m.Spec.Alias, "err", err)
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	s.mu.Lock()
 	if payload.SandboxID != "" {
 		s.sandboxID = payload.SandboxID
 	}
 	s.daemonSecret = nextSecret
 	s.runSealed = true
+	s.runInProgress = false
 	s.mu.Unlock()
-
-	for _, m := range payload.Mounts {
-		if _, err := s.mounts.Mount(r.Context(), m); err != nil {
-			s.logger.Error("initial s3 mount failed", "alias", m.Spec.Alias, "err", err)
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
 
 	s.logger.Info("microvm run hook completed", "sandboxId", payload.SandboxID)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "running"})
 }
 
 func (s *Server) handleSuspendHook(w http.ResponseWriter, r *http.Request) {
-	s.mounts.UnmountAll(r.Context())
+	if err := s.mounts.UnmountAll(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	s.logger.Info("microvm suspend hook completed")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "suspending"})
 }
@@ -201,7 +212,10 @@ func (s *Server) handleResumeHook(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleTerminateHook(w http.ResponseWriter, r *http.Request) {
 	s.procs.KillAll()
-	s.mounts.UnmountAll(r.Context())
+	if err := s.mounts.UnmountAll(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	s.logger.Info("microvm terminate hook completed")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "terminating"})
 }
@@ -351,66 +365,6 @@ func (s *Server) handleListDir(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleGitClone(w http.ResponseWriter, r *http.Request) {
-	var req protocol.GitCloneRequest
-	if err := decodeJSONBody(w, r, &req, maxJSONBodyBytes); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
-		return
-	}
-	dest, err := s.git.Clone(r.Context(), req)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"path": dest})
-}
-
-func (s *Server) handleGitStatus(w http.ResponseWriter, r *http.Request) {
-	resp, err := s.git.Status(r.Context(), r.URL.Query().Get("dir"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleGitDiff(w http.ResponseWriter, r *http.Request) {
-	diff, err := s.git.Diff(r.Context(), r.URL.Query().Get("dir"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"diff": diff})
-}
-
-func (s *Server) handleGitCommit(w http.ResponseWriter, r *http.Request) {
-	var req protocol.GitCommitRequest
-	if err := decodeJSONBody(w, r, &req, maxJSONBodyBytes); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
-		return
-	}
-	resp, err := s.git.Commit(r.Context(), req)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
-	var req protocol.GitPushRequest
-	if err := decodeJSONBody(w, r, &req, maxJSONBodyBytes); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
-		return
-	}
-	out, err := s.git.Push(r.Context(), req)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"output": out})
-}
-
 func (s *Server) handleListMounts(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"mounts": s.mounts.List()})
 }
@@ -468,7 +422,9 @@ func (s *Server) handleSnapshotRestore(w http.ResponseWriter, r *http.Request) {
 // Shutdown cleanly stops processes, unmounts volumes, and closes the workspace os.Root handle.
 func (s *Server) Shutdown(ctx context.Context) {
 	s.procs.KillAll()
-	s.mounts.UnmountAll(ctx)
+	if err := s.mounts.UnmountAll(ctx); err != nil {
+		s.logger.Error("shutdown unmount failed", "err", err)
+	}
 	_ = s.fs.Close()
 }
 

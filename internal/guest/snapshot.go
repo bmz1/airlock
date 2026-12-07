@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -137,7 +138,7 @@ func (s *SnapshotManager) Restore(ctx context.Context, presignedURL, subpath str
 	}
 
 	// Cap total decompressed bytes before tar.NewReader to prevent PAX header OOM bombs.
-	limited := io.LimitReader(dec, maxTarDecompressedBytes)
+	limited := &io.LimitedReader{R: dec, N: maxTarDecompressedBytes + 1}
 	_, extractErr := extractTarToRoot(
 		tar.NewReader(limited),
 		targetRoot,
@@ -148,6 +149,9 @@ func (s *SnapshotManager) Restore(ctx context.Context, presignedURL, subpath str
 	dec.Close()
 	if extractErr != nil {
 		return cr.n.Load(), fmt.Errorf("extract snapshot: %w", extractErr)
+	}
+	if limited.N <= 0 {
+		return cr.n.Load(), fmt.Errorf("extract snapshot: archive exceeds max decompressed size (%d bytes)", maxTarDecompressedBytes)
 	}
 	return cr.n.Load(), nil
 }
@@ -163,14 +167,38 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// limitedWriter fails once more than limit uncompressed tar bytes are written,
+// guaranteeing any uploaded snapshot fits within Restore's maxTarDecompressedBytes budget.
+type limitedWriter struct {
+	w     io.Writer
+	limit int64
+	n     int64
+}
+
+func (lw *limitedWriter) Write(p []byte) (int, error) {
+	if lw.n+int64(len(p)) > lw.limit {
+		return 0, fmt.Errorf("snapshot tar stream exceeds max decompressed size (%d bytes)", lw.limit)
+	}
+	n, err := lw.w.Write(p)
+	lw.n += int64(n)
+	return n, err
+}
+
 // writeTarZstdFromRoot walks and reads exclusively through targetRoot (*os.Root) so
 // intermediate symlinks cannot traverse outside the confined workspace directory.
+// External symlinks (e.g. Python .venv/bin/python -> /usr/bin/python3) are safely skipped
+// rather than failing the snapshot, and total archived entries/bytes match Restore's limits.
 func writeTarZstdFromRoot(w io.Writer, targetRoot *os.Root) error {
 	zw, err := zstd.NewWriter(w)
 	if err != nil {
 		return err
 	}
-	tw := tar.NewWriter(zw)
+	tw := tar.NewWriter(&limitedWriter{w: zw, limit: maxTarDecompressedBytes})
+
+	var (
+		entries    int
+		totalBytes int64
+	)
 
 	walkErr := fs.WalkDir(targetRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -191,13 +219,29 @@ func writeTarZstdFromRoot(w io.Writer, targetRoot *os.Root) error {
 			if err != nil {
 				return err
 			}
-			// Reject symlinks whose targets escape the workspace root.
+			// Skip symlinks whose targets are absolute or escape the workspace root.
 			if filepath.IsAbs(link) {
-				return fmt.Errorf("symlink %q has absolute target %q", rel, link)
+				return nil
 			}
 			resolved := filepath.Clean(filepath.Join(filepath.Dir(rel), link))
 			if resolved == ".." || strings.HasPrefix(resolved, ".."+string(filepath.Separator)) {
-				return fmt.Errorf("symlink %q escapes workspace root", rel)
+				return nil
+			}
+		} else if !info.Mode().IsRegular() && !info.IsDir() {
+			// Skip FIFOs, sockets, and device nodes.
+			return nil
+		}
+
+		entries++
+		if entries > maxTarEntries {
+			return fmt.Errorf("workspace exceeds snapshot entry limit (%d)", maxTarEntries)
+		}
+		if info.Mode().IsRegular() {
+			if info.Size() > maxTarFileBytes {
+				return fmt.Errorf("file %q exceeds max snapshot file size (%d bytes)", rel, maxTarFileBytes)
+			}
+			if totalBytes+info.Size() > maxTarTotalBytes {
+				return fmt.Errorf("workspace exceeds max snapshot size (%d bytes)", maxTarTotalBytes)
 			}
 		}
 
@@ -210,15 +254,22 @@ func writeTarZstdFromRoot(w io.Writer, targetRoot *os.Root) error {
 			return err
 		}
 		if info.Mode().IsRegular() {
-			f, err := targetRoot.Open(rel)
+			// Open with O_NONBLOCK and re-verify IsRegular() on the fd to prevent FIFO TOCTOU hangs.
+			f, err := targetRoot.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 			if err != nil {
 				return err
 			}
-			_, copyErr := io.Copy(tw, f)
+			fdInfo, statErr := f.Stat()
+			if statErr != nil || !fdInfo.Mode().IsRegular() {
+				f.Close()
+				return fmt.Errorf("file %q changed type during snapshot", rel)
+			}
+			n, copyErr := io.Copy(tw, io.LimitReader(f, info.Size()))
 			f.Close()
 			if copyErr != nil {
 				return copyErr
 			}
+			totalBytes += n
 		}
 		return nil
 	})

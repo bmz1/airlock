@@ -63,6 +63,15 @@ func run(logger *slog.Logger, insecureDev bool) error {
 		maxActiveSandboxes = n
 	}
 
+	mountSTSDurationSec := 0
+	if rawDur := strings.TrimSpace(os.Getenv("AIRLOCK_MOUNT_STS_DURATION_SEC")); rawDur != "" {
+		n, err := strconv.Atoi(rawDur)
+		if err != nil || n < 900 || n > provider.AWSMaxMicroVMDurationSec {
+			return fmt.Errorf("invalid AIRLOCK_MOUNT_STS_DURATION_SEC %q (must be 900..%d)", rawDur, provider.AWSMaxMicroVMDurationSec)
+		}
+		mountSTSDurationSec = n
+	}
+
 	// Fail closed on authentication unless --insecure-dev is explicitly enabled in local mode.
 	authCfg := api.AuthConfig{
 		APIKey:     apiKey,
@@ -112,9 +121,10 @@ func run(logger *slog.Logger, insecureDev bool) error {
 			DefaultImageIdentifier:  os.Getenv("AIRLOCK_AWS_IMAGE"),
 			ExecutionRoleARN:        os.Getenv("AIRLOCK_AWS_EXECUTION_ROLE_ARN"),
 			MountAssumeRoleARN:      os.Getenv("AIRLOCK_MOUNT_ROLE_ARN"),
+			MountSTSDurationSec:     mountSTSDurationSec,
 			SnapshotBucket:          os.Getenv("AIRLOCK_SNAPSHOT_BUCKET"),
 			EgressNetworkConnectors: splitCSV(os.Getenv("AIRLOCK_EGRESS_CONNECTORS")),
-			AllowedS3Buckets:        splitCSV(os.Getenv("AIRLOCK_ALLOWED_S3_BUCKETS")),
+			AllowedS3FileSystems:    splitCSV(os.Getenv("AIRLOCK_ALLOWED_S3FILES_IDS")),
 		})
 		closeProv = func() {}
 	case "local":
@@ -134,6 +144,7 @@ func run(logger *slog.Logger, insecureDev bool) error {
 		PreviewBaseDomain:  previewDomain,
 		PreviewScheme:      previewScheme,
 		DefaultImage:       os.Getenv("AIRLOCK_AWS_IMAGE"),
+		AllowedImages:      splitCSV(os.Getenv("AIRLOCK_ALLOWED_IMAGES")),
 		MaxActiveSandboxes: maxActiveSandboxes,
 		Logger:             logger,
 	})
@@ -153,6 +164,12 @@ func run(logger *slog.Logger, insecureDev bool) error {
 	}
 
 	root := http.NewServeMux()
+	// Expose /healthz outside HostAndOriginGuard so ALB/ECS/K8s pod-IP health probes succeed.
+	root.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
 	root.Handle("/mcp", api.HostAndOriginGuard(allowedHosts, allowedOrigins, mcpHandler))
 	if enablePathPreview {
 		// Disabled by default to avoid same-origin XSS between preview apps and Control Plane APIs.

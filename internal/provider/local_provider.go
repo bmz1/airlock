@@ -228,23 +228,25 @@ func (lp *LocalProvider) Resume(ctx context.Context, providerID string) (Instanc
 }
 
 func (lp *LocalProvider) Terminate(ctx context.Context, providerID string) error {
-	lp.mu.Lock()
+	lp.mu.RLock()
 	inst, ok := lp.instances[providerID]
-	if ok {
-		delete(lp.instances, providerID)
-	}
-	lp.mu.Unlock()
+	lp.mu.RUnlock()
 	if !ok {
 		return nil
 	}
-	hookErr := lp.postHook(ctx, inst.hookSrv.url+"/aws/lambda-microvms/runtime/v1/terminate", nil)
+	if err := lp.postHook(ctx, inst.hookSrv.url+"/aws/lambda-microvms/runtime/v1/terminate", nil); err != nil {
+		return err
+	}
+	lp.mu.Lock()
+	delete(lp.instances, providerID)
+	lp.mu.Unlock()
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	inst.dataSrv.close(shutdownCtx)
 	inst.hookSrv.close(shutdownCtx)
 	inst.guestSrv.Shutdown(shutdownCtx)
 	_ = os.RemoveAll(filepath.Dir(inst.workspaceDir))
-	return hookErr
+	return nil
 }
 
 func (lp *LocalProvider) AuthHeaders(_ context.Context, _ string, port int) (http.Header, error) {

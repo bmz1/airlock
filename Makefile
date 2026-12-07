@@ -19,4 +19,4 @@ run-local:
 	AIRLOCK_PROVIDER=local AIRLOCK_ADDR=127.0.0.1:8088 go run ./cmd/airlock-server
 
 clean:
-	rm -rf $(BIN_DIR) airlock.db
+	rm -rf $(BIN_DIR) airlock.db airlock.db-wal airlock.db-shm

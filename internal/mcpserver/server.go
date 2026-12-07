@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -22,7 +23,7 @@ func NewStreamableHandler(svc *core.SandboxService, logger *slog.Logger) http.Ha
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	server := NewServer(svc)
+	server := NewServer(svc, logger)
 	return mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server {
 			return server
@@ -35,25 +36,26 @@ func NewStreamableHandler(svc *core.SandboxService, logger *slog.Logger) http.Ha
 	)
 }
 
-// NewServer creates an MCP Server with Airlock's 11 lifecycle, execution, filesystem, git, mount, and snapshot tools.
-func NewServer(svc *core.SandboxService) *mcp.Server {
+// NewServer creates an MCP Server with Airlock's 10 lifecycle, execution, filesystem, mount, and snapshot tools.
+func NewServer(svc *core.SandboxService, logger *slog.Logger) *mcp.Server {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	s := mcp.NewServer(&mcp.Implementation{
 		Name:    "airlock",
 		Version: "0.1.0",
 	}, nil)
 
-	registerSandboxTools(s, svc)
+	registerSandboxTools(s, svc, logger)
 	return s
 }
 
 type createInput struct {
 	Name           string               `json:"name,omitempty" jsonschema:"Optional human-readable sandbox name"`
 	Image          string               `json:"image,omitempty" jsonschema:"AWS Lambda MicroVM image ARN or alias (optional)"`
-	GitURL         string               `json:"git_url,omitempty" jsonschema:"Optional Git repository URL to clone into /workspace"`
-	GitRevision    string               `json:"git_revision,omitempty" jsonschema:"Optional Git branch, tag, or revision"`
 	SnapshotID     string               `json:"snapshot_id,omitempty" jsonschema:"Optional snapshot ID to fork from"`
 	Ports          []int                `json:"ports,omitempty" jsonschema:"Up to 15 TCP ports to expose via preview URLs"`
-	Mounts         []protocol.MountSpec `json:"mounts,omitempty" jsonschema:"Optional S3 buckets/prefixes to mount at /mnt/s3/<alias>"`
+	Mounts         []protocol.MountSpec `json:"mounts,omitempty" jsonschema:"Optional Amazon S3 Files filesystems to mount at /mnt/s3/<alias>"`
 	IdleTimeoutSec int                  `json:"idle_timeout_sec,omitempty" jsonschema:"Seconds before auto-suspend ($0 compute); default 600"`
 }
 
@@ -109,31 +111,15 @@ type listFilesInput struct {
 	Path      string `json:"path,omitempty" jsonschema:"Directory path (defaults to /workspace)"`
 }
 
-type gitInput struct {
-	SandboxID string   `json:"sandbox_id" jsonschema:"Target sandbox ID"`
-	Action    string   `json:"action" jsonschema:"Git action: clone, status, diff, commit, or push"`
-	Dir       string   `json:"dir,omitempty" jsonschema:"Repository directory relative to /workspace"`
-	URL       string   `json:"url,omitempty" jsonschema:"Repository URL (for clone)"`
-	Revision  string   `json:"revision,omitempty" jsonschema:"Branch or tag (for clone)"`
-	Message   string   `json:"message,omitempty" jsonschema:"Commit message (for commit)"`
-	Paths     []string `json:"paths,omitempty" jsonschema:"Paths to stage (for commit; empty stages all)"`
-	Remote    string   `json:"remote,omitempty" jsonschema:"Remote name (for push; default origin)"`
-	Branch    string   `json:"branch,omitempty" jsonschema:"Branch name (for push)"`
-}
-
-type gitOutput struct {
-	Action string `json:"action"`
-	Result any    `json:"result"`
-}
-
 type mountS3Input struct {
-	SandboxID string `json:"sandbox_id" jsonschema:"Target sandbox ID"`
-	Action    string `json:"action" jsonschema:"Mount action: mount, unmount, or list"`
-	Alias     string `json:"alias,omitempty" jsonschema:"Mount alias (mounted at /mnt/s3/<alias>)"`
-	Bucket    string `json:"bucket,omitempty" jsonschema:"S3 bucket name (for mount)"`
-	Prefix    string `json:"prefix,omitempty" jsonschema:"Optional S3 key prefix"`
-	Mode      string `json:"mode,omitempty" jsonschema:"Access mode: ro (default) or rw"`
-	Region    string `json:"region,omitempty" jsonschema:"Optional AWS region"`
+	SandboxID     string `json:"sandbox_id" jsonschema:"Target sandbox ID"`
+	Action        string `json:"action" jsonschema:"Mount action: mount, unmount, or list"`
+	Alias         string `json:"alias,omitempty" jsonschema:"Mount alias (mounted at /mnt/s3/<alias>)"`
+	FileSystemID  string `json:"file_system_id,omitempty" jsonschema:"Amazon S3 Files filesystem ID (fs-...) for mount"`
+	AccessPointID string `json:"access_point_id,omitempty" jsonschema:"Optional Amazon S3 Files access point ID (fsap-...)"`
+	Subpath       string `json:"subpath,omitempty" jsonschema:"Optional filesystem subpath"`
+	Mode          string `json:"mode,omitempty" jsonschema:"Access mode: ro (default) or rw"`
+	Region        string `json:"region,omitempty" jsonschema:"Optional AWS region"`
 }
 
 type mountS3Output struct {
@@ -164,10 +150,13 @@ type lifecycleOutput struct {
 	Status  string            `json:"status,omitempty"`
 }
 
-func registerSandboxTools(s *mcp.Server, svc *core.SandboxService) {
+func registerSandboxTools(s *mcp.Server, svc *core.SandboxService, logger *slog.Logger) {
+	maskErr := func(err error) error {
+		return sanitizeMCPError(err, logger)
+	}
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sandbox_create",
-		Description: "Create an isolated AWS Lambda MicroVM sandbox with optional Git clone, S3 mounts, snapshot fork, and exposed preview ports.",
+		Description: "Create an isolated AWS Lambda MicroVM sandbox with optional Amazon S3 Files mounts, snapshot fork, and exposed preview ports.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in createInput) (*mcp.CallToolResult, core.SandboxView, error) {
 		req := core.CreateSandboxRequest{
 			Name:           in.Name,
@@ -178,11 +167,9 @@ func registerSandboxTools(s *mcp.Server, svc *core.SandboxService) {
 		}
 		if in.SnapshotID != "" {
 			req.Source = &protocol.Source{Type: protocol.SourceTypeSnapshot, SnapshotID: in.SnapshotID}
-		} else if in.GitURL != "" {
-			req.Source = &protocol.Source{Type: protocol.SourceTypeGit, URL: in.GitURL, Revision: in.GitRevision}
 		}
 		view, err := svc.CreateSandbox(ctx, req)
-		return nil, view, err
+		return nil, view, maskErr(err)
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -190,7 +177,7 @@ func registerSandboxTools(s *mcp.Server, svc *core.SandboxService) {
 		Description: "List sandboxes managed by Airlock, optionally filtered by lifecycle status.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listInput) (*mcp.CallToolResult, listOutput, error) {
 		list, err := svc.ListSandboxes(ctx, store.SandboxStatus(in.Status))
-		return nil, listOutput{Sandboxes: list}, err
+		return nil, listOutput{Sandboxes: list}, maskErr(err)
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -207,7 +194,7 @@ func registerSandboxTools(s *mcp.Server, svc *core.SandboxService) {
 			TimeoutSec: in.TimeoutSec,
 		})
 		if err != nil {
-			return nil, protocol.CommandInfo{}, err
+			return nil, protocol.CommandInfo{}, maskErr(err)
 		}
 		info.Stdout, info.Truncated = truncateTail(info.Stdout, maxMCPOutputChars, info.Truncated)
 		info.Stderr, info.Truncated = truncateTail(info.Stderr, maxMCPOutputChars, info.Truncated)
@@ -222,19 +209,21 @@ func registerSandboxTools(s *mcp.Server, svc *core.SandboxService) {
 		case "status":
 			info, err := svc.GetCommand(ctx, in.SandboxID, in.CommandID)
 			if err != nil {
-				return nil, protocol.CommandInfo{}, err
+				return nil, protocol.CommandInfo{}, maskErr(err)
 			}
 			info.Stdout, info.Truncated = truncateTail(info.Stdout, maxMCPOutputChars, info.Truncated)
 			info.Stderr, info.Truncated = truncateTail(info.Stderr, maxMCPOutputChars, info.Truncated)
 			return nil, info, nil
 		case "kill":
 			if err := svc.KillCommand(ctx, in.SandboxID, in.CommandID); err != nil {
-				return nil, protocol.CommandInfo{}, err
+				return nil, protocol.CommandInfo{}, maskErr(err)
 			}
 			info, err := svc.GetCommand(ctx, in.SandboxID, in.CommandID)
 			if err != nil {
 				return nil, protocol.CommandInfo{ID: in.CommandID, Status: protocol.CommandStatusKilled}, nil
 			}
+			info.Stdout, info.Truncated = truncateTail(info.Stdout, maxMCPOutputChars, info.Truncated)
+			info.Stderr, info.Truncated = truncateTail(info.Stderr, maxMCPOutputChars, info.Truncated)
 			return nil, info, nil
 		default:
 			return nil, protocol.CommandInfo{}, fmt.Errorf("unsupported action %q (use status or kill)", in.Action)
@@ -251,7 +240,7 @@ func registerSandboxTools(s *mcp.Server, svc *core.SandboxService) {
 			EndLine:   in.EndLine,
 		})
 		if err != nil {
-			return nil, readFileOutput{}, err
+			return nil, readFileOutput{}, maskErr(err)
 		}
 		content, truncated := truncateTail(string(data), maxMCPOutputChars, false)
 		return nil, readFileOutput{Path: in.Path, Content: content, Truncated: truncated}, nil
@@ -265,7 +254,7 @@ func registerSandboxTools(s *mcp.Server, svc *core.SandboxService) {
 			Cwd:   in.Cwd,
 			Files: in.Files,
 		})
-		return nil, writeFileOutput{FilesWritten: n}, err
+		return nil, writeFileOutput{FilesWritten: n}, maskErr(err)
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -273,67 +262,30 @@ func registerSandboxTools(s *mcp.Server, svc *core.SandboxService) {
 		Description: "List files and directories inside a sandbox path.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listFilesInput) (*mcp.CallToolResult, protocol.FileListResponse, error) {
 		res, err := svc.ListDir(ctx, in.SandboxID, in.Path)
-		return nil, res, err
-	})
-
-	mcp.AddTool(s, &mcp.Tool{
-		Name:        "sandbox_git",
-		Description: "Perform structured Git operations (clone, status, diff, commit, push) inside a sandbox.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in gitInput) (*mcp.CallToolResult, gitOutput, error) {
-		switch in.Action {
-		case "clone":
-			p, err := svc.GitClone(ctx, in.SandboxID, protocol.GitCloneRequest{
-				URL:      in.URL,
-				Dest:     in.Dir,
-				Revision: in.Revision,
-			})
-			return nil, gitOutput{Action: "clone", Result: map[string]string{"path": p}}, err
-		case "status":
-			st, err := svc.GitStatus(ctx, in.SandboxID, in.Dir)
-			return nil, gitOutput{Action: "status", Result: st}, err
-		case "diff":
-			d, err := svc.GitDiff(ctx, in.SandboxID, in.Dir)
-			d, _ = truncateTail(d, maxMCPOutputChars, false)
-			return nil, gitOutput{Action: "diff", Result: map[string]string{"diff": d}}, err
-		case "commit":
-			c, err := svc.GitCommit(ctx, in.SandboxID, protocol.GitCommitRequest{
-				Dir:     in.Dir,
-				Message: in.Message,
-				Paths:   in.Paths,
-			})
-			return nil, gitOutput{Action: "commit", Result: c}, err
-		case "push":
-			out, err := svc.GitPush(ctx, in.SandboxID, protocol.GitPushRequest{
-				Dir:    in.Dir,
-				Remote: in.Remote,
-				Branch: in.Branch,
-			})
-			return nil, gitOutput{Action: "push", Result: map[string]string{"output": out}}, err
-		default:
-			return nil, gitOutput{}, fmt.Errorf("unsupported git action %q", in.Action)
-		}
+		return nil, res, maskErr(err)
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sandbox_mount_s3",
-		Description: "Dynamically mount, unmount, or list S3 buckets inside a sandbox using scoped STS credentials.",
+		Description: "Dynamically mount, unmount, or list Amazon S3 Files filesystems inside a sandbox using scoped STS credentials.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mountS3Input) (*mcp.CallToolResult, mountS3Output, error) {
 		switch in.Action {
 		case "mount":
 			info, err := svc.MountS3(ctx, in.SandboxID, protocol.MountSpec{
-				Alias:  in.Alias,
-				Bucket: in.Bucket,
-				Prefix: in.Prefix,
-				Mode:   in.Mode,
-				Region: in.Region,
+				Alias:         in.Alias,
+				FileSystemID:  in.FileSystemID,
+				AccessPointID: in.AccessPointID,
+				Subpath:       in.Subpath,
+				Mode:          in.Mode,
+				Region:        in.Region,
 			})
-			return nil, mountS3Output{Action: "mount", Result: info}, err
+			return nil, mountS3Output{Action: "mount", Result: info}, maskErr(err)
 		case "unmount":
 			err := svc.UnmountS3(ctx, in.SandboxID, in.Alias)
-			return nil, mountS3Output{Action: "unmount", Result: "unmounted"}, err
+			return nil, mountS3Output{Action: "unmount", Result: "unmounted"}, maskErr(err)
 		case "list":
 			list, err := svc.ListMounts(ctx, in.SandboxID)
-			return nil, mountS3Output{Action: "list", Result: list}, err
+			return nil, mountS3Output{Action: "list", Result: list}, maskErr(err)
 		default:
 			return nil, mountS3Output{}, fmt.Errorf("unsupported mount action %q", in.Action)
 		}
@@ -346,13 +298,13 @@ func registerSandboxTools(s *mcp.Server, svc *core.SandboxService) {
 		switch in.Action {
 		case "create":
 			snap, err := svc.CreateSnapshot(ctx, in.SandboxID, in.Name)
-			return nil, snapshotOutput{Action: "create", Result: snap}, err
+			return nil, snapshotOutput{Action: "create", Result: snap}, maskErr(err)
 		case "list":
 			snaps, err := svc.ListSnapshots(ctx)
-			return nil, snapshotOutput{Action: "list", Result: snaps}, err
+			return nil, snapshotOutput{Action: "list", Result: snaps}, maskErr(err)
 		case "delete":
 			err := svc.DeleteSnapshot(ctx, in.SnapshotID)
-			return nil, snapshotOutput{Action: "delete", Result: "deleted"}, err
+			return nil, snapshotOutput{Action: "delete", Result: "deleted"}, maskErr(err)
 		default:
 			return nil, snapshotOutput{}, fmt.Errorf("unsupported snapshot action %q", in.Action)
 		}
@@ -366,36 +318,52 @@ func registerSandboxTools(s *mcp.Server, svc *core.SandboxService) {
 		case "get":
 			v, err := svc.GetSandbox(ctx, in.SandboxID)
 			if err != nil {
-				return nil, lifecycleOutput{}, err
+				return nil, lifecycleOutput{}, maskErr(err)
 			}
 			return nil, lifecycleOutput{Action: "get", Sandbox: &v}, nil
 		case "suspend":
 			v, err := svc.SuspendSandbox(ctx, in.SandboxID)
 			if err != nil {
-				return nil, lifecycleOutput{}, err
+				return nil, lifecycleOutput{}, maskErr(err)
 			}
 			return nil, lifecycleOutput{Action: "suspend", Sandbox: &v}, nil
 		case "resume":
 			v, err := svc.ResumeSandbox(ctx, in.SandboxID)
 			if err != nil {
-				return nil, lifecycleOutput{}, err
+				return nil, lifecycleOutput{}, maskErr(err)
 			}
 			return nil, lifecycleOutput{Action: "resume", Sandbox: &v}, nil
 		case "archive":
 			v, err := svc.ArchiveSandbox(ctx, in.SandboxID)
 			if err != nil {
-				return nil, lifecycleOutput{}, err
+				return nil, lifecycleOutput{}, maskErr(err)
 			}
 			return nil, lifecycleOutput{Action: "archive", Sandbox: &v}, nil
 		case "terminate":
 			if err := svc.TerminateSandbox(ctx, in.SandboxID); err != nil {
-				return nil, lifecycleOutput{}, err
+				return nil, lifecycleOutput{}, maskErr(err)
 			}
 			return nil, lifecycleOutput{Action: "terminate", Status: "terminated"}, nil
 		default:
 			return nil, lifecycleOutput{}, fmt.Errorf("unsupported lifecycle action %q", in.Action)
 		}
 	})
+}
+
+// sanitizeMCPError returns domain errors as-is while masking unexpected internal
+// infrastructure errors (SQLite, AWS SDK, internal endpoints) from MCP clients.
+func sanitizeMCPError(err error, logger *slog.Logger) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, store.ErrNotFound) ||
+		errors.Is(err, core.ErrInvalidInput) ||
+		errors.Is(err, core.ErrForbidden) ||
+		errors.Is(err, core.ErrConflict) {
+		return err
+	}
+	logger.Error("internal mcp tool error", "err", err)
+	return errors.New("internal server error")
 }
 
 // truncateTail bounds output to maxBytes without splitting multi-byte UTF-8 runes.

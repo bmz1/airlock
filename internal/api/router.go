@@ -181,14 +181,7 @@ func (s *Server) registerSessionRoutes(mux *http.ServeMux, prefix string) {
 	mux.HandleFunc("POST "+prefix+"/fs/mkdir", s.handleMkdir)
 	mux.HandleFunc("GET "+prefix+"/fs/list", s.handleListDir)
 
-	// Git
-	mux.HandleFunc("POST "+prefix+"/git/clone", s.handleGitClone)
-	mux.HandleFunc("GET "+prefix+"/git/status", s.handleGitStatus)
-	mux.HandleFunc("GET "+prefix+"/git/diff", s.handleGitDiff)
-	mux.HandleFunc("POST "+prefix+"/git/commit", s.handleGitCommit)
-	mux.HandleFunc("POST "+prefix+"/git/push", s.handleGitPush)
-
-	// S3 Mounts
+	// S3 Files Mounts
 	mux.HandleFunc("GET "+prefix+"/mounts", s.handleListMounts)
 	mux.HandleFunc("POST "+prefix+"/mounts", s.handleMountS3)
 	mux.HandleFunc("DELETE "+prefix+"/mounts/{alias}", s.handleUnmountS3)
@@ -411,66 +404,6 @@ func (s *Server) handleListDir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleGitClone(w http.ResponseWriter, r *http.Request) {
-	var req protocol.GitCloneRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
-		return
-	}
-	p, err := s.svc.GitClone(r.Context(), r.PathValue("id"), req)
-	if err != nil {
-		s.writeServiceError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"path": p})
-}
-
-func (s *Server) handleGitStatus(w http.ResponseWriter, r *http.Request) {
-	resp, err := s.svc.GitStatus(r.Context(), r.PathValue("id"), r.URL.Query().Get("dir"))
-	if err != nil {
-		s.writeServiceError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleGitDiff(w http.ResponseWriter, r *http.Request) {
-	diff, err := s.svc.GitDiff(r.Context(), r.PathValue("id"), r.URL.Query().Get("dir"))
-	if err != nil {
-		s.writeServiceError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"diff": diff})
-}
-
-func (s *Server) handleGitCommit(w http.ResponseWriter, r *http.Request) {
-	var req protocol.GitCommitRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
-		return
-	}
-	resp, err := s.svc.GitCommit(r.Context(), r.PathValue("id"), req)
-	if err != nil {
-		s.writeServiceError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
-	var req protocol.GitPushRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
-		return
-	}
-	out, err := s.svc.GitPush(r.Context(), r.PathValue("id"), req)
-	if err != nil {
-		s.writeServiceError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"output": out})
 }
 
 func (s *Server) handleListMounts(w http.ResponseWriter, r *http.Request) {
